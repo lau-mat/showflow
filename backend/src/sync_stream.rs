@@ -132,7 +132,7 @@ pub fn route(event: &SyncEvent, visible: &HashSet<Uuid>, user_id: Uuid) -> Actio
 
 /// How long a stream may live: until its access token expires (the client then reconnects with a
 /// fresh one), so a revoked login cannot keep listening.
-pub fn lifetime(expires_at: i64, now: i64) -> Duration {
+pub(crate) fn lifetime(expires_at: i64, now: i64) -> Duration {
     Duration::from_secs((expires_at - now).max(0) as u64)
 }
 

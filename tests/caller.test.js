@@ -53,8 +53,8 @@ test("a device with no way in is told why instead of being asked for anything", 
     const byAccount = policy(false, false, false, true);
     for (const [kind, closed, inApp, expected] of [
         ["call", policy(), false, /not opened the caller role/], ["view", policy(), true, /not opened this session/],
-        ["call", byAccount, false, /owner made a caller/], ["call", byAccount, true, /no caller pass/],
-        ["view", byAccount, false, /people with access/], ["view", byAccount, true, /needs access to the show/]
+        ["call", byAccount, false, /made a show caller/], ["call", byAccount, true, /no caller pass/],
+        ["view", byAccount, false, /has access to this show/], ["view", byAccount, true, /needs access to the show/]
     ]) {
         const { asked, prompt } = prompting({});
         assert.equal(await askClaim(kind, closed, "x", prompt, inApp), null);
@@ -202,11 +202,78 @@ test("the socket address comes from the app, from ?ws=, or from the session's ow
 
     const urls = [];
     const info = (body, ok = true) => async url => { urls.push(url); return { ok, json: async () => body }; };
-    assert.deepEqual(await resolveSessionAddress(at(""), undefined, info({ protocol: 2, ws_port: 47102 })), { host: "192.168.1.5", wsPort: 47102 });
+    assert.deepEqual(await resolveSessionAddress(at(""), undefined, info({ protocol: 3, ws_port: 47102 })), { host: "192.168.1.5", wsPort: 47102 });
     // The ShowFlow app asking a session running on another machine.
-    assert.deepEqual(await resolveSessionAddress(at("?host=10.0.0.7&port=47190", "tauri.localhost"), undefined, info({ protocol: 2, ws_port: 47191 })), { host: "10.0.0.7", wsPort: 47191 });
+    assert.deepEqual(await resolveSessionAddress(at("?host=10.0.0.7&port=47190", "tauri.localhost"), undefined, info({ protocol: 3, ws_port: 47191 })), { host: "10.0.0.7", wsPort: 47191 });
     assert.deepEqual(urls, ["/session-info", "http://10.0.0.7:47190/session-info"]);
 
-    await assert.rejects(resolveSessionAddress(at(""), undefined, info({ protocol: 3, ws_port: 1 })), ProtocolMismatch);
+    await assert.rejects(resolveSessionAddress(at(""), undefined, info({ protocol: 99, ws_port: 1 })), ProtocolMismatch);
     await assert.rejects(resolveSessionAddress(at(""), undefined, info({}, false)), /no running ShowFlow session/);
+});
+
+test("session features follow the host's capabilities", async () => {
+    const { hasSessionFeature } = await import("../frontend/shared/js/session_types.ts");
+    const cloud = { host: "cloud", features: ["account_access"] };
+    assert.equal(hasSessionFeature(cloud, "account_access"), true);
+    assert.equal(hasSessionFeature(cloud, "ai"), false);
+    assert.equal(hasSessionFeature(null, "account_access"), false, "unknown host: nothing is assumed");
+    assert.equal(hasSessionFeature({ host: "cloud", features: ["unknown"] }, "unknown"), false);
+});
+
+test("a cloud session is reached through the page's own origin, over TLS when the page is", async () => {
+    const id = "6f1c2c1e-8f0a-4c43-9d53-0a3a5b8a9c11";
+    const https = await resolveSessionAddress({ hostname: "show.example", host: "show.example", protocol: "https:", search: `?cloud=${id}` }, undefined);
+    assert.equal(https.url, `wss://show.example/api/sessions/${id}/ws`);
+    const dev = await resolveSessionAddress({ hostname: "localhost", host: "localhost:3000", protocol: "http:", search: `?cloud=${id}` }, undefined);
+    assert.equal(dev.url, `ws://localhost:3000/api/sessions/${id}/ws`);
+    await assert.rejects(resolveSessionAddress({ hostname: "x", search: "?cloud=../../etc" }, undefined), /not a ShowFlow session link/);
+});
+
+test("accounts prove themselves to the cloud with a fresh token, to a venue host with the app's pass", async () => {
+    const { cloudAccountClaim, accountClaim } = await import("../frontend/session/js/claim.ts");
+    const answer = (ok, body) => async () => ({ ok, json: async () => body });
+    assert.deepEqual(await cloudAccountClaim(answer(true, { access_token: "tok" })), { method: "account", pass: "tok", proof: "" });
+    assert.equal(await cloudAccountClaim(answer(false, {})), null, "not signed in");
+    assert.equal(await cloudAccountClaim(async () => { throw new Error("offline"); }), null);
+    // Not inside the app and not the cloud: nothing to offer.
+    const venue = { session_id: "s", show_id: "x", nonce: "n", capabilities: { host: "desktop", features: [] } };
+    assert.equal(await accountClaim(venue), null);
+});
+
+test("a cloud session is probed through its websocket route: gone means 404", async () => {
+    const { probeSession } = await import("../frontend/shared/js/session_socket.ts");
+    const answer = status => async url => { assert.equal(url, "https://show.example/api/sessions/x/ws"); return { status }; };
+    const address = { host: "show.example", wsPort: 0, url: "wss://show.example/api/sessions/x/ws" };
+    await probeSession(address, answer(400));
+    await assert.rejects(probeSession(address, answer(404)), /has ended/);
+    await assert.rejects(probeSession(address, async () => { throw new TypeError("offline"); }));
+    await probeSession({ host: "h", wsPort: 1 }, async () => assert.fail("venue sessions are probed by resolving the address"));
+});
+
+test("when a restarted host forgot the token, an account device proves itself again instead of being sent away", async () => {
+    storage.set("showflow.caller.abc", "forgotten");
+    const claim = { method: "account", pass: "tok", proof: "" };
+    const { instance, log } = flow({ allowed: policy(false, false, false, true), account: async () => claim });
+    assert.ok(instance.resume());
+    instance.handle(status("denied", "Your access has ended"));
+    await new Promise(r => setTimeout(r, 0));
+    assert.deepEqual(log.slice(1), [["send", claim]], "no 'lost' in between");
+    instance.handle(status("granted", null, "fresh"));
+    assert.deepEqual(log.at(-1), ["granted"]);
+
+    // Not signed in (no claim) or refused: now the device is told.
+    storage.set("showflow.caller.abc", "forgotten");
+    const none = flow({ allowed: policy(false, false, false, true), account: async () => null });
+    none.instance.resume();
+    none.instance.handle(status("denied", "Your access has ended"));
+    await new Promise(r => setTimeout(r, 0));
+    assert.deepEqual(none.log.at(-1), ["lost", "Your access has ended"]);
+
+    storage.set("showflow.caller.abc", "forgotten");
+    const refused = flow({ allowed: policy(false, false, false, true), account: async () => claim });
+    refused.instance.resume();
+    refused.instance.handle(status("denied", "Your access has ended"));
+    await new Promise(r => setTimeout(r, 0));
+    refused.instance.handle(status("denied", "You may not call this show"));
+    assert.deepEqual(refused.log.at(-1), ["lost", "You may not call this show"]);
 });

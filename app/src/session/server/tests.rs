@@ -4,13 +4,16 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use protocol::session::{AccessKind, AccessPolicy, AccessSettings};
+use protocol::session::{AccessKind, AccessPolicy, AccessSettings, PROTOCOL_VERSION};
 use protocol::sync::{EntityKind, OpKind};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use sessionhost::MAX_MESSAGE_BYTES;
+use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use uuid::Uuid;
 
 use super::*;
 use crate::session::registry::Sessions;
@@ -240,7 +243,7 @@ async fn only_callers_move_the_show_and_two_presses_advance_it_once() {
 
     let mut ann = Client::connect(session.ws_port).await;
     let mut ben = Client::connect(session.ws_port).await;
-    assert_eq!(ann.welcome["protocol"], 2);
+    assert_eq!(ann.welcome["protocol"], PROTOCOL_VERSION);
     assert_eq!(ann.welcome["session_id"], session.session_id.as_str());
     assert_ne!(ann.welcome["nonce"], ben.welcome["nonce"]);
 
@@ -373,7 +376,7 @@ async fn the_web_server_says_where_the_socket_is_and_serves_the_pages() {
     assert!(head.starts_with("http/1.1 200"), "{head}");
     assert!(head.contains("access-control-allow-origin: *"), "the app must be able to ask: {head}");
     let info: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(info, json!({"protocol": 2, "session_id": session.session_id, "show_name": "Gala", "ws_port": session.ws_port}));
+    assert_eq!(info, json!({"protocol": PROTOCOL_VERSION, "session_id": session.session_id, "show_name": "Gala", "ws_port": session.ws_port}));
     for secret in [session.inspect(|l| l.host_token().to_owned())] {
         assert!(!body.contains(&secret));
     }
@@ -430,7 +433,7 @@ async fn oversized_and_malformed_messages_do_not_hurt_the_session() {
     let huge = "x".repeat(MAX_MESSAGE_BYTES + 1);
     let _ = client.socket.send(Message::Text(huge)).await;
     assert!(client.closed().await, "an oversized message ends that connection");
-    assert_eq!(Client::connect(session.ws_port).await.welcome["protocol"], 2, "others carry on");
+    assert_eq!(Client::connect(session.ws_port).await.welcome["protocol"], PROTOCOL_VERSION, "others carry on");
     session.stop();
 }
 

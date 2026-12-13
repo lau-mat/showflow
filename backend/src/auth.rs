@@ -102,6 +102,11 @@ impl AuthConfig {
             .map_err(AuthError::internal)
     }
 
+    /// Who an access token belongs to, and until when it is valid. For checks outside a request.
+    pub(crate) fn verify_access_token(&self, token: &str) -> Option<(Uuid, i64)> {
+        self.verify(token).ok().map(|claims| (claims.sub, claims.exp))
+    }
+
     fn verify(&self, token: &str) -> Result<Claims, AuthError> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[ISSUER]);
@@ -127,6 +132,8 @@ pub(crate) struct AppState {
     mailer: Arc<dyn Mailer>,
     /// Fan-out of "a show changed" announcements to the connected live streams.
     pub(crate) hub: crate::sync_stream::SyncHub,
+    /// The sessions this instance runs.
+    pub(crate) sessions: Arc<crate::hosted_session::Registry>,
 }
 
 pub(crate) fn state(pool: PgPool, auth: AuthConfig) -> AppState {
@@ -135,6 +142,7 @@ pub(crate) fn state(pool: PgPool, auth: AuthConfig) -> AppState {
         auth: Arc::new(auth),
         mailer: Arc::new(LogMailer),
         hub: crate::sync_stream::SyncHub::new(),
+        sessions: Arc::new(crate::hosted_session::Registry::new()),
     }
 }
 

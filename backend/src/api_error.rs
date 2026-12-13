@@ -20,6 +20,7 @@ pub enum ApiError {
     NotFound,
     Conflict(&'static str),
     Gone(&'static str),
+    TooMany(&'static str),
     Internal,
 }
 
@@ -61,6 +62,7 @@ impl IntoResponse for ApiError {
             Self::NotFound => (StatusCode::NOT_FOUND, "Not found".to_owned()),
             Self::Conflict(message) => (StatusCode::CONFLICT, message.to_owned()),
             Self::Gone(message) => (StatusCode::GONE, message.to_owned()),
+            Self::TooMany(message) => (StatusCode::TOO_MANY_REQUESTS, message.to_owned()),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong".to_owned()),
         };
         (status, Json(Body { error })).into_response()

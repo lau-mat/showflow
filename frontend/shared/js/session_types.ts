@@ -2,7 +2,7 @@
 import type { ShowDetails } from "./show_types";
 
 /** Bumped when a change would make an older page misbehave. */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export type AccessMethod = "open" | "code" | "request" | "account" | "host";
 /** What a host guards: getting in at all (seeing the show), and running it. */
@@ -55,6 +55,22 @@ export interface SessionState {
     joined_users: SessionClient[];
 }
 
+export type HostKind = "desktop" | "cloud";
+
+/** Mirrors SessionFeature. A feature this version does not know arrives as "unknown". */
+export type SessionFeature = "discovery" | "account_access" | "offline_operation" | "ai" | "unknown";
+
+/** What the host of a session can do (mirrors SessionCapabilities). Not the same as the device's `Feature`. */
+export interface SessionCapabilities {
+    host: HostKind;
+    features: SessionFeature[];
+}
+
+/** False when the host lacks the feature, and while the host is not known yet. */
+export function hasSessionFeature(capabilities: SessionCapabilities | null | undefined, feature: SessionFeature): boolean {
+    return feature !== "unknown" && !!capabilities?.features?.includes(feature);
+}
+
 export interface Welcome {
     protocol: number;
     session_id: string;
@@ -64,6 +80,7 @@ export interface Welcome {
     policy: AccessPolicy;
     /** Who may join. When open, this device is in already. */
     view_policy: AccessPolicy;
+    capabilities: SessionCapabilities;
 }
 
 /** Messages the server sends, keyed by their `command` tag (ServerMessage). */

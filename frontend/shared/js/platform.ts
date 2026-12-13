@@ -6,6 +6,7 @@ export type Feature =
     | "showEditor"
     | "sessionView"
     | "sessionHost"
+    | "cloudSession"
     | "sessionDiscovery"
     | "qrShare"
     | "fullscreenWindow"
@@ -35,7 +36,7 @@ type ProfileDefinition = Omit<PlatformProfile, "kind" | "os">;
 
 const features = (enabled: Feature[]): Record<Feature, boolean> => {
     const all: Feature[] = [
-        "showEditor", "sessionView", "sessionHost", "sessionDiscovery",
+        "showEditor", "sessionView", "sessionHost", "cloudSession", "sessionDiscovery",
         "qrShare", "fullscreenWindow", "print", "offlineData"
     ];
     return Object.fromEntries(all.map(feature => [feature, enabled.includes(feature)])) as Record<Feature, boolean>;
@@ -51,7 +52,7 @@ export const PROFILES: Record<PlatformKind, ProfileDefinition> = {
         landingPage: "home",
         tokenStorage: "device",
         features: features([
-            "showEditor", "sessionView", "sessionHost", "sessionDiscovery",
+            "showEditor", "sessionView", "sessionHost", "cloudSession", "sessionDiscovery",
             "qrShare", "fullscreenWindow", "print", "offlineData"
         ])
     },
@@ -62,7 +63,7 @@ export const PROFILES: Record<PlatformKind, ProfileDefinition> = {
         registerPage: "register",
         landingPage: "home",
         tokenStorage: "device",
-        features: features(["showEditor", "sessionView", "sessionDiscovery", "offlineData"])
+        features: features(["showEditor", "sessionView", "cloudSession", "sessionDiscovery", "offlineData"])
     },
     web: {
         transport: "rest",
@@ -71,7 +72,7 @@ export const PROFILES: Record<PlatformKind, ProfileDefinition> = {
         registerPage: "register",
         landingPage: "home",
         tokenStorage: "cookie",
-        features: features(["showEditor", "sessionView", "print"])
+        features: features(["showEditor", "sessionView", "cloudSession", "print"])
     }
 };
 

@@ -7,6 +7,7 @@ import { ChangeBus } from "../sync/bus";
 import { SyncStatusStore } from "../sync/status";
 import { refreshCallerAccess } from "../sync/caller_access";
 import { createIpcCallerApi, createIpcDataApi, createIpcDiscoveryApi, createIpcHostApi, createIpcSyncApi } from "./ipc";
+import { createCloudHostApi } from "./cloud_host";
 import { createRestAuthApi, createRestDataApi, createRestShareApi, RestClient } from "./rest";
 import type { AuthApi, DataApi, DiscoveryApi, HostApi, ShareApi } from "./types";
 
@@ -17,6 +18,8 @@ export interface ApiBundle {
     data: DataApi;
     /** Null where the platform cannot host sessions. */
     host: HostApi | null;
+    /** Sessions run by the cloud; null where the platform has no cloud sessions. */
+    cloudHost: HostApi | null;
     /** Null where the platform cannot search the network (a browser). */
     discovery: DiscoveryApi | null;
     /** Keeps the local database converged with the cloud; null on the web (no local copy). */
@@ -98,6 +101,9 @@ export async function initApi(profile: PlatformProfile = getPlatform()): Promise
         session,
         data: local ? createIpcDataApi(bus) : createRestDataApi(client, bus),
         host: profile.features.sessionHost ? createIpcHostApi() : null,
+        cloudHost: profile.features.cloudSession
+            ? createCloudHostApi(client, { publicUrl: profile.kind === "web" ? window.location.origin : (env?.VITE_PUBLIC_URL ?? "") })
+            : null,
         discovery: profile.features.sessionDiscovery ? createIpcDiscoveryApi() : null,
         sync,
         syncStatus,

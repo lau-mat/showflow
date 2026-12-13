@@ -3,7 +3,7 @@
 import "/shared/js/compound_components";
 import { codeProblem, MAX_CODE_CHARS, MIN_CODE_CHARS } from "/shared/js/caller_code";
 import { dynamicPrompt, type ElementDefinition } from "/shared/js/dynamic_generator";
-import type { AccessKind, AccessPolicy, AccessSettings } from "/shared/js/session_types";
+import type { HostKind, AccessKind, AccessPolicy, AccessSettings } from "/shared/js/session_types";
 import type { Show } from "/shared/js/show_types";
 import { getApi } from "../api";
 import type { HostApi } from "../api/types";
@@ -76,6 +76,22 @@ export function withMode(settings: AccessSettings, kind: AccessKind, mode: Acces
 
 export const codeAttributes = { autocapitalize: "off", autocorrect: "off", autocomplete: "off", spellcheck: "false", maxlength: MAX_CODE_CHARS };
 
+/** In the cloud the account is checked in the browser too, so the hint is not about apps. */
+const CLOUD_ACCOUNT_HINTS: Record<AccessKind, string> = {
+    view: "Signed-in people with access to this show (see Share).",
+    call: "Signed-in people marked “Show caller” under Share."
+};
+
+/** What a choice means for this gate on this kind of host. */
+export function hintFor(kind: AccessKind, mode: AccessMode, hostKind: HostKind): string {
+    return hostKind === "cloud" && mode === "account" ? CLOUD_ACCOUNT_HINTS[kind] : GATES[kind].hints[mode];
+}
+
+/** "Only this computer" means nothing where the session runs in the cloud. */
+export function modesFor(kind: AccessKind, hostKind: HostKind): AccessMode[] {
+    return GATES[kind].modes.filter(mode => hostKind === "desktop" || mode !== "host");
+}
+
 export function requireHost(): HostApi {
     const { host } = getApi();
     if (!host) throw new Error("This device cannot host sessions.");
@@ -86,8 +102,8 @@ export function requireHost(): HostApi {
  * One gate's dropdown with a line under it saying what the choice means. The dropdown is
  * `<prefix>-<kind>`, the line `<prefix>-<kind>-hint`.
  */
-export function accessField(prefix: string, kind: AccessKind, mode: AccessMode, change: (mode: AccessMode, select: HTMLSelectElement) => void, target?: string): ElementDefinition[] {
-    const gate = GATES[kind];
+export function accessField(prefix: string, kind: AccessKind, mode: AccessMode, change: (mode: AccessMode, select: HTMLSelectElement) => void, target?: string, hostKind: HostKind = "desktop"): ElementDefinition[] {
+    const gate = { ...GATES[kind], modes: modesFor(kind, hostKind) };
     const id = `${prefix}-${kind}`;
     const placed = target ? { target } : {};
     return [
@@ -102,13 +118,13 @@ export function accessField(prefix: string, kind: AccessKind, mode: AccessMode, 
                     const select = event.target as HTMLSelectElement;
                     const chosen = select.value as AccessMode;
                     const hint = document.getElementById(`${id}-hint`);
-                    if (hint) hint.textContent = gate.hints[chosen];
+                    if (hint) hint.textContent = hintFor(kind, chosen, hostKind);
                     change(chosen, select);
                 }
             },
             ...placed
         },
-        { type: "p", id: `${id}-hint`, classes: "access-hint", text: gate.hints[mode], ...placed }
+        { type: "p", id: `${id}-hint`, classes: "access-hint", text: hintFor(kind, mode, hostKind), ...placed }
     ];
 }
 
@@ -130,8 +146,7 @@ export function settingsFrom(values: Record<string, unknown>, previous: AccessSe
 }
 
 /** The settings behind the editor's settings button. A running session follows at once. */
-export async function openSessionSettings(show: Pick<Show, "id" | "name">): Promise<void> {
-    const host = requireHost();
+export async function openSessionSettings(show: Pick<Show, "id" | "name">, host: HostApi = requireHost()): Promise<void> {
     const settings = await host.settings(show.id);
     const modes = { view: modeOf(settings.view), call: modeOf(settings.caller) };
 
@@ -146,7 +161,7 @@ export async function openSessionSettings(show: Pick<Show, "id" | "name">): Prom
             const group = document.getElementById(`settings-${kind}-code-group`);
             if (group) group.style.display = mode === "code" ? "" : "none";
             showWarning();
-        }),
+        }, undefined, host.kind),
         {
             type: "input-label", id: `settings-${kind}-code`,
             label: `${GATES[kind].codeLabel} (${MIN_CODE_CHARS}–${MAX_CODE_CHARS} characters, empty to generate one)`,

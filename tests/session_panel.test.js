@@ -5,7 +5,7 @@ import "./helpers/ts_hooks.js";
 const hints = new Map();
 globalThis.document = { getElementById: id => hints.get(id) ?? hints.set(id, {}).get(id), activeElement: null };
 
-const { installApi } = await import("../frontend/main/js/api/index.ts");
+const { installApi, getApi } = await import("../frontend/main/js/api/index.ts");
 const panel = await import("../frontend/main/js/pages/session_panel.ts");
 const access = await import("../frontend/main/js/pages/session_settings.ts");
 
@@ -106,13 +106,13 @@ test("closing the door to others warns that nobody else can call either", () => 
 });
 
 const status = (view = {}, extra = {}) => ({
-    session_id: "s1", show_id: "show-1", show_name: "Gala", url: "http://192.168.1.5:47123", account_ready: true, discoverable: true, ...extra,
+    session_id: "s1", show_id: "show-1", show_name: "Gala", url: "http://192.168.1.5:47123", account_ready: true, discoverable: true, capabilities: { host: "desktop", features: ["discovery", "account_access"] }, ...extra,
     view: {
         settings: settings("code", "code", { view_code: "DOOR1234", caller_code: "ABCDEF12" }),
         view_paused_seconds: null, call_paused_seconds: null, current_cue: null, people: [], callers: [], requests: [], ...view
     }
 });
-const actions = log => ({ refresh: async () => { log.push("refresh"); }, close: () => log.push("close"), toggleCode: kind => log.push(["toggle", kind]) });
+const actions = log => ({ host: getApi().host, refresh: async () => { log.push("refresh"); }, close: () => log.push("close"), toggleCode: kind => log.push(["toggle", kind]) });
 const content = (state, shown = [], log = []) => panel.panelContent(state, "<svg/>", new Set(shown), actions(log));
 const texts = defs => defs.map(d => d.text).filter(t => typeof t === "string");
 const buttons = (defs, text) => defs.filter(d => d.type === "button" && d.text === text);
@@ -204,4 +204,26 @@ test("changing and generating a code go to the right gate with valid values only
     await buttons(content(status()), "Generate")[1].events.click();
     assert.deepEqual(host.calls.at(-1), ["setCode", "s1", "call", null, 32]);
     for (const bad of ["5", "33", "7.5", ""]) assert.ok((await seen[0].onValidate({ codeLength: bad })).codeLength, bad);
+});
+
+test("a session in the cloud offers what the cloud can do: no QR, no 'only this computer', no discovery warning", () => {
+    hostApi();
+    const cloud = status({}, { discoverable: false, capabilities: { host: "cloud", features: ["account_access"] }, url: "https://show.example/client.html?cloud=abc" });
+    const elements = panel.panelContent(cloud, "", new Set(), actions([]));
+    assert.ok(!elements.some(e => e.type === "svg" && e.sketch), "no QR code");
+    assert.ok(elements.some(e => e.id === "sessionUrl"), "the link is there");
+    assert.ok(!elements.some(e => /cannot find this session by themselves/.test(e.text ?? "")), "discovery is not offered, so it is not missed");
+    assert.ok(elements.some(e => e.text === "Open caller view"));
+    const dropdown = elements.find(e => e.id === "panel-view");
+    assert.ok(!options(dropdown).includes("host"));
+    // The same session on a computer keeps the choice and the QR.
+    const local = panel.panelContent(status(), "<svg/>", new Set(), actions([]));
+    assert.ok(options(local.find(e => e.id === "panel-view")).includes("host"));
+    assert.ok(local.some(e => e.type === "svg" && e.sketch));
+});
+
+test("the account hint speaks of signed-in people in the cloud and of apps on a computer", () => {
+    assert.match(access.hintFor("view", "account", "cloud"), /Signed-in people/);
+    assert.match(access.hintFor("view", "account", "desktop"), /ShowFlow apps/);
+    assert.equal(access.hintFor("call", "code", "cloud"), access.GATES.call.hints.code);
 });

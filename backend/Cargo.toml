@@ -5,7 +5,9 @@ edition = "2021"
 
 [dependencies]
 protocol = { path = "../protocol" }
-axum = "0.7"
+showlogic = { path = "../showlogic" }
+sessionhost = { path = "../sessionhost" }
+axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1.0", features = ["full"] }
 sqlx = { version = "0.8.6", features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate", "uuid", "chrono"] }
 dotenvy = { version = "0.15" }
@@ -22,3 +24,4 @@ uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.24"

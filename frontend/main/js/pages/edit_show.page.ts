@@ -107,8 +107,9 @@ function buildEditShowLayout(data: ShowDetails): ElementDefinition[] {
             { type: "svg", classes: ["btn-icon", "btn-muted"], file: "icons/edit.svg", attributes: { title: "Edit show details" }, events: { click: editShowDetails }, target: "@mainHeaderActions" }
         ] : []),
         // Who may join and call this show's sessions: a setting of this computer, whatever the role.
-        ...(hasFeature("sessionHost")
-            ? [{ type: "svg", classes: ["btn-icon", "btn-muted"], file: "icons/settings.svg", attributes: { title: "Session settings" }, events: { click: () => { void openSessionSettings(data.show); } }, target: "@mainHeaderActions" }]
+        // (On a computer that can host, they are those of sessions on this computer; elsewhere the cloud's.)
+        ...(hasFeature("sessionHost") || hasFeature("cloudSession")
+            ? [{ type: "svg", classes: ["btn-icon", "btn-muted"], file: "icons/settings.svg", attributes: { title: "Session settings" }, events: { click: () => { void openSessionSettings(data.show, getApi().host ?? getApi().cloudHost ?? undefined); } }, target: "@mainHeaderActions" }]
             : []),
         { type: "svg", classes: ["btn-icon", "btn-muted"], file: "icons/share.svg", attributes: { title: "Share" }, events: { click: () => openShareBox(data.show.id, data.show.name, role) }, target: "@mainHeaderActions" },
         ...(hasFeature("print")

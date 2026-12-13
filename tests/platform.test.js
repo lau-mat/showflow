@@ -62,6 +62,8 @@ test("feature table: apps keep local data, only desktop hosts sessions, only web
         assert.equal(features.sessionView, true);
     }
     assert.deepEqual([desktop.sessionHost, mobile.sessionHost, web.sessionHost], [true, false, false]);
+    // Cloud sessions need no local hosting: every platform can run one.
+    assert.deepEqual([desktop.cloudSession, mobile.cloudSession, web.cloudSession], [true, true, true]);
     assert.deepEqual([desktop.qrShare, mobile.qrShare, web.qrShare], [true, false, false]);
     assert.deepEqual([desktop.fullscreenWindow, mobile.fullscreenWindow, web.fullscreenWindow], [true, false, false]);
     assert.deepEqual([desktop.sessionDiscovery, mobile.sessionDiscovery, web.sessionDiscovery], [true, true, false]);

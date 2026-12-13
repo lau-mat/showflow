@@ -1,0 +1,20 @@
+[package]
+name = "sessionhost"
+version = "0.1.0"
+edition = "2021"
+
+# The transport of a live session: a websocket per device in front of `showlogic`. Shared by the
+# desktop app and the cloud backend, so both speak to devices exactly the same way. It knows
+# nothing about sqlite, Postgres, ports or Tauri; the host passes those in.
+[dependencies]
+protocol = { path = "../protocol" }
+showlogic = { path = "../showlogic" }
+axum = { version = "0.7", features = ["ws"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["sync", "macros", "rt"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.24"

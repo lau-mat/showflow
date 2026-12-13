@@ -39,6 +39,8 @@ pub struct SessionStatus {
     pub account_ready: bool,
     /// Other apps on the network can find this session without typing its address.
     pub discoverable: bool,
+    /// What this host offers (the clients' view of it arrives in `welcome`).
+    pub capabilities: protocol::session::SessionCapabilities,
 }
 
 fn join_url(port: u16) -> String {
@@ -133,7 +135,8 @@ pub async fn session_status(session_id: String, sessions: State<'_, Sessions>, d
         let conn = db.0.lock().map_err(|e| e.to_string())?;
         caller_store::ready_to_verify(&conn, &session.show_id)?
     };
-    Ok(SessionStatus { info: info(&session), view, account_ready, discoverable: sessions.is_discoverable().await })
+    let capabilities = session.inspect(|logic| logic.capabilities().clone());
+    Ok(SessionStatus { info: info(&session), view, account_ready, discoverable: sessions.is_discoverable().await, capabilities })
 }
 
 #[tauri::command]

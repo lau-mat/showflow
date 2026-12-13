@@ -15,7 +15,7 @@ const [socket] = FakeWebSocket.instances;
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 const none = { open: false, code: false, request: false, account: false };
-const welcome = { command: "welcome", protocol: 2, session_id: "s2", show_id: "show-1", nonce: "n", policy: none, view_policy: { ...none, code: true } };
+const welcome = { command: "welcome", protocol: 3, session_id: "s2", show_id: "show-1", nonce: "n", policy: none, view_policy: { ...none, code: true } };
 
 test("a protected session shows only the way in, and asks for the code at once", async () => {
     socket.receive(welcome);

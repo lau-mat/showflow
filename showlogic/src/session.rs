@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use protocol::session::{
     AccessKind, AccessMethod, AccessPolicy, AccessSettings, AccessState, CallerInfo, Claim, ClientMessage,
-    JoinedUser, ServerMessage, SessionSnapshot, PROTOCOL_VERSION,
+    JoinedUser, ServerMessage, SessionCapabilities, SessionFeature, SessionSnapshot, PROTOCOL_VERSION,
 };
 use uuid::Uuid;
 
@@ -158,6 +158,7 @@ pub struct SessionLogic {
     /// Everyone who joined as crew, kept after they disconnect so a reload can restore them.
     joined: Vec<(ConnectionId, String, Option<String>)>,
     verifier: Option<Arc<dyn PassVerifier>>,
+    capabilities: SessionCapabilities,
 }
 
 fn clean_name(name: &str) -> String {
@@ -199,7 +200,30 @@ impl SessionLogic {
             order: Vec::new(),
             joined: Vec::new(),
             verifier: None,
+            capabilities: SessionCapabilities::desktop(),
         })
+    }
+
+    /// What this host offers (default: a desktop app's baseline). Set before anyone connects.
+    pub fn set_capabilities(&mut self, capabilities: SessionCapabilities) {
+        self.capabilities = capabilities;
+    }
+
+    pub fn capabilities(&self) -> &SessionCapabilities {
+        &self.capabilities
+    }
+
+    /// Features that need the host's help (a message that asks for AI) check this first, so the
+    /// host refuses what it cannot do whatever the client shows.
+    pub fn supports(&self, feature: SessionFeature) -> bool {
+        self.capabilities.has(feature)
+    }
+
+    /// Puts the show back where it was (a host that restarted). Before anyone connects.
+    pub fn restore_cue(&mut self, current_cue: Option<i64>, show_started_at: Option<f64>, cue_started_at: Option<f64>) {
+        self.current_cue = current_cue;
+        self.show_started_at = show_started_at;
+        self.cue_started_at = cue_started_at;
     }
 
     pub fn set_verifier(&mut self, verifier: Arc<dyn PassVerifier>) {
@@ -270,6 +294,7 @@ impl SessionLogic {
             nonce,
             policy: self.call.policy,
             view_policy: self.view.policy,
+            capabilities: self.capabilities.clone(),
         })];
         if self.is_admitted(id) {
             effects.extend(self.show_to(id));

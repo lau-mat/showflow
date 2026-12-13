@@ -626,3 +626,25 @@ fn account_access_tells_joining_apart_from_calling_and_ends_with_membership() {
     assert_eq!(state_of(&effects, "1"), Some(AccessState::Revoked));
     assert!(l.is_admitted("1") && !l.is_admitted("2"));
 }
+
+#[test]
+fn the_welcome_tells_every_device_what_this_host_can_do() {
+    use protocol::session::{SessionCapabilities, SessionFeature};
+    let mut l = logic(policy(true, false, false, false));
+    let caps = |effects: &[Effect]| match &effects[0] {
+        Effect::Send(_, ServerMessage::Welcome { capabilities, .. }) => capabilities.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(caps(&connect(&mut l, "1")), SessionCapabilities::desktop());
+    l.set_capabilities(SessionCapabilities::cloud());
+    assert_eq!(caps(&connect(&mut l, "2")), SessionCapabilities::cloud());
+    assert!(!l.supports(SessionFeature::Ai) && l.supports(SessionFeature::AccountAccess));
+}
+
+#[test]
+fn a_restarted_host_puts_the_show_back_where_it_was() {
+    let mut l = logic(open_door());
+    l.restore_cue(Some(4), Some(100.0), Some(250.5));
+    let snapshot = l.snapshot();
+    assert_eq!((snapshot.current_cue, snapshot.show_started_at, snapshot.cue_started_at), (Some(4), Some(100.0), Some(250.5)));
+}

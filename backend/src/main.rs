@@ -6,6 +6,7 @@ mod api_error;
 mod auth;
 mod caller_pass;
 mod cors;
+mod hosted_session;
 mod mail;
 mod sharing;
 mod shows;
@@ -58,7 +59,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn start_server(pool: PgPool, auth: auth::AuthConfig) -> Result<(), std::io::Error> {
     // One database listener per instance feeds every connected live stream.
     let state = auth::state(pool.clone(), auth);
-    sync_stream::spawn_listener(pool, state.hub.clone());
+    sync_stream::spawn_listener(pool.clone(), state.hub.clone());
+    // Sessions that were running when this backend last stopped come back.
+    hosted_session::resume_orphans(&state).await.map_err(std::io::Error::other)?;
+    let (reaper, reaper_pool) = (state.sessions.clone(), pool);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            reaper.reap(&reaper_pool).await;
+        }
+    });
     let origins = cors::parse_origins(env::var("AUTH_ALLOWED_ORIGINS").ok().as_deref());
     let app = Router::new()
         .route("/", get(|| async { "Hello from Showflow Rust Backend!" }))
@@ -67,6 +78,7 @@ async fn start_server(pool: PgPool, auth: auth::AuthConfig) -> Result<(), std::i
         .merge(sharing::routes())
         .merge(caller_pass::routes())
         .merge(sync_stream::routes())
+        .merge(hosted_session::routes())
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(origins, cors::layer));
 
@@ -74,7 +86,7 @@ async fn start_server(pool: PgPool, auth: auth::AuthConfig) -> Result<(), std::i
     let listener = tokio::net::TcpListener::bind(&address).await?;
     println!("Backend server running on http://{address}");
 
-    axum::serve(listener, app).await
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await
 }
 
 #[cfg(test)]

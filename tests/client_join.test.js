@@ -29,7 +29,7 @@ test("a new client joins with the chosen role and stores the id the server confi
 
 test("becoming caller from the crew page moves the device to the caller view", () => {
     socket.receive({
-        command: "welcome", protocol: 2, session_id: "s9", show_id: "show-1", nonce: "n",
+        command: "welcome", protocol: 3, session_id: "s9", show_id: "show-1", nonce: "n",
         policy: { open: true, code: false, request: false, account: false },
         view_policy: { open: true, code: false, request: false, account: false }
     });

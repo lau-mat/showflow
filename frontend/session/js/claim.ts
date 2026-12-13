@@ -6,7 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import "/shared/js/compound_components";
 import { dynamicGenerator, dynamicPrompt, generateDynamic, type ElementDefinition } from "/shared/js/dynamic_generator";
 import { codeProblem, MAX_CODE_CHARS } from "/shared/js/caller_code";
-import { resolveSessionAddress, SessionSocket } from "/shared/js/session_socket";
+import { probeSession, resolveSessionAddress, SessionSocket } from "/shared/js/session_socket";
 import type { AccessKind, AccessPolicy, Claim, ServerMessages } from "/shared/js/session_types";
 
 const resumeKey = (kind: AccessKind, sessionId: string) => `showflow.${kind === "call" ? "caller" : "view"}.${sessionId}`;
@@ -32,7 +32,32 @@ export const pageNotice = {
 /** The pages run inside the ShowFlow app (not in a plain browser). */
 const insideApp = (): boolean => "__TAURI_INTERNALS__" in window;
 
-type SessionChallenge = Pick<ServerMessages["welcome"], "session_id" | "show_id" | "nonce">;
+type SessionChallenge = Pick<ServerMessages["welcome"], "session_id" | "show_id" | "nonce"> & Partial<Pick<ServerMessages["welcome"], "capabilities">>;
+
+/**
+ * A session run by the cloud checks the account itself: the claim carries a fresh access token.
+ * A browser gets one from its refresh cookie; null when nobody is signed in.
+ */
+export async function cloudAccountClaim(request: typeof fetch = (input, init) => fetch(input, init)): Promise<Claim | null> {
+    try {
+        const response = await request("/api/auth/refresh", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "X-ShowFlow-Platform": "web/session" },
+            body: "{}"
+        });
+        if (!response.ok) return null;
+        const { access_token } = await response.json() as { access_token?: string };
+        return access_token ? { method: "account", pass: access_token, proof: "" } : null;
+    } catch {
+        return null;
+    }
+}
+
+/** What a device can prove with its account to this host: the cloud wants a token, a venue host a pass. */
+export async function accountClaim(challenge: SessionChallenge): Promise<Claim | null> {
+    return challenge.capabilities?.host === "cloud" ? cloudAccountClaim() : appAccountClaim(challenge);
+}
 
 /**
  * The app's answer to this host's challenge, if the signed-in account holds a caller pass for the
@@ -57,14 +82,14 @@ const WORDING = {
         title: "Join the session",
         code: "Access code",
         closed: "The host has not opened this session to other devices.",
-        browser: "Only signed-in ShowFlow apps of people with access to this show can join.",
+        browser: "Sign in to ShowFlow in this browser with an account that has access to this show, then reload this page.",
         noPass: "This app has no pass for this show. Your account needs access to the show, and the app has to be online once after that."
     },
     call: {
         title: "Become show caller",
         code: "Caller code",
         closed: "The host has not opened the caller role to other devices.",
-        browser: "Only signed-in ShowFlow apps that the owner made a caller can call this show.",
+        browser: "Sign in to ShowFlow in this browser with an account that the owner made a show caller, then reload this page.",
         noPass: "This app has no caller pass for this show. The owner has to mark your account as “Show caller” under Share, and the app has to be online once after that."
     }
 } as const;
@@ -149,6 +174,8 @@ export class AccessFlow {
     private challenge: SessionChallenge | null = null;
     /** The host turned the account claim down: the next press goes another way. */
     private accountRefused = false;
+    /** A stored token stopped working and the account is being tried in its place. */
+    private reclaiming = false;
     policy: AccessPolicy = { open: false, code: false, request: false, account: false };
     granted = false;
     /** What the last claim was, to tell a stale stored token from a wrong code. */
@@ -188,7 +215,7 @@ export class AccessFlow {
     async request(name: string): Promise<void> {
         if (this.policy.account && !this.accountRefused && this.challenge) {
             // A pass needs no typing, so it is always tried first.
-            const claim = await (this.deps.account ?? appAccountClaim)(this.challenge);
+            const claim = await (this.deps.account ?? accountClaim)(this.challenge);
             if (claim) {
                 this.claim(claim);
                 return;
@@ -198,11 +225,22 @@ export class AccessFlow {
         if (claim) this.claim(claim);
     }
 
+    private async reclaim(reason: string | null): Promise<void> {
+        const claim = this.challenge ? await (this.deps.account ?? accountClaim)(this.challenge) : null;
+        if (claim) {
+            this.claim(claim);
+        } else {
+            this.reclaiming = false;
+            this.deps.onLost(reason);
+        }
+    }
+
     handle(status: ServerMessages["caller_status"]): void {
         const { kind } = this.deps;
         switch (status.state) {
             case "granted":
                 this.granted = true;
+                this.reclaiming = false;
                 if (this.sessionId && status.resume_token) resumeToken.save(kind, this.sessionId, status.resume_token);
                 this.deps.onGranted();
                 return;
@@ -212,10 +250,23 @@ export class AccessFlow {
             case "denied":
                 if (this.lastMethod === "resume") {
                     if (this.sessionId) resumeToken.clear(kind, this.sessionId);
+                    // A host that restarted forgot the tokens it gave out; an account proves itself again.
+                    if (this.policy.account && !this.accountRefused && this.challenge) {
+                        this.reclaiming = true;
+                        void this.reclaim(status.reason);
+                        return;
+                    }
                     this.deps.onLost(status.reason);
                     return;
                 }
-                if (this.lastMethod === "account") this.accountRefused = true;
+                if (this.lastMethod === "account") {
+                    this.accountRefused = true;
+                    if (this.reclaiming) {
+                        this.reclaiming = false;
+                        this.deps.onLost(status.reason);
+                        return;
+                    }
+                }
                 this.deps.notify(status.reason ?? "Not allowed.");
                 return;
             case "revoked":
@@ -289,6 +340,6 @@ export async function openSessionSocket(): Promise<SessionSocket> {
         showNotice(error instanceof Error ? error.message : "Could not reach the session.", 0);
         throw error;
     }
-    socket.onClose(() => reconnectWhenPossible(() => resolveSessionAddress()));
+    socket.onClose(() => reconnectWhenPossible(async () => probeSession(await resolveSessionAddress())));
     return socket;
 }

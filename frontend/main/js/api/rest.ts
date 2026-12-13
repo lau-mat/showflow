@@ -17,7 +17,7 @@ export interface RestClientOptions {
 }
 
 export interface RequestOptions {
-    method?: "GET" | "POST" | "PATCH" | "DELETE";
+    method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
     body?: unknown;
     /** Aborts the request (used to close the live stream). */
     signal?: AbortSignal;

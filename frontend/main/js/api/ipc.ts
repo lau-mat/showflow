@@ -51,6 +51,7 @@ export function createIpcCallerApi(): CallerStoreApi {
 
 export function createIpcHostApi(): HostApi {
     return {
+        kind: "desktop",
         startSession: showId => invoke("start_session", { showId }),
         listSessions: () => invoke("list_sessions"),
         status: sessionId => invoke("session_status", { sessionId }),

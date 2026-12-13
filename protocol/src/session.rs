@@ -7,7 +7,64 @@ use serde::{Deserialize, Serialize};
 use crate::show::ShowDetails;
 
 /// Bumped when a change would make an older client misbehave.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// Where a session's show logic runs.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostKind {
+    /// Inside a desktop app, on the venue network.
+    Desktop,
+    /// In the cloud, reached through the internet.
+    Cloud,
+}
+
+/// Something a session may or may not be able to do, depending on where it runs. Clients ask
+/// `SessionCapabilities::has` instead of assuming. A feature this version does not know reads as
+/// `Unknown`, so a newer host never breaks an older client.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionFeature {
+    /// Found by other apps on the local network.
+    Discovery,
+    /// Callers and viewers may get in with their ShowFlow account.
+    AccountAccess,
+    /// Keeps running without an internet connection.
+    OfflineOperation,
+    /// AI analysis of the running show. Which hosts have it depends on their hardware.
+    Ai,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What the host of a session offers. Chosen by the host when it creates the session and sent to
+/// every client in `welcome`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SessionCapabilities {
+    pub host: HostKind,
+    pub features: Vec<SessionFeature>,
+}
+
+impl SessionCapabilities {
+    pub fn new(host: HostKind, features: &[SessionFeature]) -> Self {
+        Self { host, features: features.to_vec() }
+    }
+
+    /// The baseline of a session run by a desktop app. The app adds what its platform can do
+    /// (for example `Ai`).
+    pub fn desktop() -> Self {
+        Self::new(HostKind::Desktop, &[SessionFeature::Discovery, SessionFeature::AccountAccess, SessionFeature::OfflineOperation])
+    }
+
+    /// A session run by the cloud backend: no AI, no local network, no offline use.
+    pub fn cloud() -> Self {
+        Self::new(HostKind::Cloud, &[SessionFeature::AccountAccess])
+    }
+
+    pub fn has(&self, feature: SessionFeature) -> bool {
+        feature != SessionFeature::Unknown && self.features.contains(&feature)
+    }
+}
 
 /// The two things a host guards, each with its own policy and code: getting in at all (`View`:
 /// seeing the show) and running it (`Call`).
@@ -173,7 +230,15 @@ pub struct SessionSnapshot {
 pub enum ServerMessage {
     /// First message on every connection. `nonce` is fresh per connection (account proofs sign
     /// it). `policy` is for the caller role. With an open `view_policy` the device is already in.
-    Welcome { protocol: u32, session_id: String, show_id: String, nonce: String, policy: AccessPolicy, view_policy: AccessPolicy },
+    Welcome {
+        protocol: u32,
+        session_id: String,
+        show_id: String,
+        nonce: String,
+        policy: AccessPolicy,
+        view_policy: AccessPolicy,
+        capabilities: SessionCapabilities,
+    },
     /// The host changed who may become caller, or who may join.
     Policy { policy: AccessPolicy, view_policy: AccessPolicy },
     /// Whether this device is in. Show content follows `granted` by itself.
@@ -242,6 +307,18 @@ mod tests {
         let join: ClientMessage = serde_json::from_value(json!({"command": "request_view", "claim": {"method": "request", "name": "Sam"}})).unwrap();
         assert_eq!(join, ClientMessage::RequestView { claim: Claim::Request { name: "Sam".into() } });
         assert_eq!(serde_json::to_value(AccessKind::View).unwrap(), json!("view"));
+    }
+
+    #[test]
+    fn capabilities_differ_per_host_and_unknown_features_are_tolerated() {
+        assert!(SessionCapabilities::desktop().has(SessionFeature::Discovery));
+        let cloud = SessionCapabilities::cloud();
+        assert!(!cloud.has(SessionFeature::Discovery) && !cloud.has(SessionFeature::Ai) && !cloud.has(SessionFeature::OfflineOperation));
+        assert!(cloud.has(SessionFeature::AccountAccess));
+        let newer: SessionCapabilities = serde_json::from_value(json!({"host": "cloud", "features": ["account_access", "quantum"]})).unwrap();
+        assert_eq!(newer.features, vec![SessionFeature::AccountAccess, SessionFeature::Unknown]);
+        assert!(!newer.has(SessionFeature::Unknown));
+        assert_eq!(serde_json::to_value(&cloud).unwrap(), json!({"host": "cloud", "features": ["account_access"]}));
     }
 
     #[test]

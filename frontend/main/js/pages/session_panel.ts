@@ -3,9 +3,9 @@
 // IPC; nothing on the session's network socket can manage a session.
 import { codeProblem, MAX_CODE_CHARS, MIN_CODE_CHARS } from "/shared/js/caller_code";
 import { addHoverBox, dynamicPrompt, type ElementDefinition } from "/shared/js/dynamic_generator";
-import type { AccessKind, AccessMethod } from "/shared/js/session_types";
+import { hasSessionFeature, type AccessKind, type AccessMethod } from "/shared/js/session_types";
 import type { Show } from "/shared/js/show_types";
-import type { SessionStatus } from "../api/types";
+import type { HostApi, SessionStatus } from "../api/types";
 import { accessField, accessWarning, codeAttributes, gateCode, GATES, modeOf, requireHost, withMode, type AccessMode } from "./session_settings";
 
 type Box = ReturnType<typeof addHoverBox>;
@@ -15,9 +15,9 @@ const METHOD_LABELS: Record<AccessMethod, string> = {
 };
 
 /** Starts a session at once with the show's settings. Returns its id, or null if it failed. */
-export async function startShowSession(show: Pick<Show, "id" | "name">): Promise<string | null> {
+export async function startShowSession(show: Pick<Show, "id" | "name">, host: HostApi = requireHost()): Promise<string | null> {
     try {
-        return (await requireHost().startSession(show.id)).session_id;
+        return (await host.startSession(show.id)).session_id;
     } catch (error) {
         await dynamicPrompt({
             title: `Could not start “${show.name}”`,
@@ -29,13 +29,15 @@ export async function startShowSession(show: Pick<Show, "id" | "name">): Promise
 }
 
 export interface PanelActions {
+    /** The host the session runs on: this computer's or the cloud's. */
+    host: HostApi;
     refresh: () => Promise<void>;
     toggleCode: (kind: AccessKind) => void;
     close: () => void;
 }
 
 export function panelContent(status: SessionStatus, qr: string, shownCodes: ReadonlySet<AccessKind>, actions: PanelActions): ElementDefinition[] {
-    const host = requireHost();
+    const { host } = actions;
     const id = status.session_id;
     const { view } = status;
     const { settings } = view;
@@ -69,14 +71,14 @@ export function panelContent(status: SessionStatus, qr: string, shownCodes: Read
             { type: "div", classes: "invite-link-row", varId: line, target: "@panel" },
             { type: "span", classes: "session-code", data: { gate: kind }, text: shown ? code : "•".repeat(Math.min(code.length, 16)), target: `@${line}` },
             chip(shown ? "Hide" : "Show", () => actions.toggleCode(kind)),
-            chip("Change", then(() => changeCode(id, kind))),
-            chip("Generate", then(() => generateCode(id, kind, code.length))),
+            chip("Change", then(() => changeCode(host, id, kind))),
+            chip("Generate", then(() => generateCode(host, id, kind, code.length))),
             ...(paused ? [{ type: "p", classes: "modal-error-message", text: `Many wrong codes were tried: code entry is paused for ${paused} s.`, target: "@panel" }] : [])
         ];
     };
 
     const gate = (kind: AccessKind): ElementDefinition[] => [
-        ...accessField("panel", kind, modes[kind], (mode, select) => { void changeAccess(kind, mode, select); }, "@panel"),
+        ...accessField("panel", kind, modes[kind], (mode, select) => { void changeAccess(kind, mode, select); }, "@panel", status.capabilities.host),
         ...(modes[kind] === "account" && !status.account_ready
             ? [{ type: "p", classes: "modal-error-message", text: "Account access does not work yet: this computer has to sync with the cloud once (and the server must offer it).", target: "@panel" }]
             : []),
@@ -133,13 +135,18 @@ export function panelContent(status: SessionStatus, qr: string, shownCodes: Read
         // Requests come first: someone is waiting.
         ...requests,
         { type: "h3", text: "Join", target: "@panel" },
-        { type: "div", classes: "session-qr", varId: "qrBox", target: "@panel" },
-        { type: "svg", sketch: qr, target: "@qrBox" },
-        { type: "div", classes: "invite-link-row", varId: "urlRow", target: "@panel" },
-        { type: "input", id: "sessionUrl", attributes: { type: "text", readonly: "readonly", value: status.url }, target: "@urlRow" },
-        { type: "button", classes: "chip", text: "Copy", attributes: { type: "button" }, events: { click: () => { void navigator.clipboard?.writeText(status.url); } }, target: "@urlRow" },
+        // Some hosts offer no QR code: then there is only the link.
+        ...(qr ? [
+            { type: "div", classes: "session-qr", varId: "qrBox", target: "@panel" },
+            { type: "svg", sketch: qr, target: "@qrBox" }
+        ] : []),
+        ...(status.url ? [
+            { type: "div", classes: "invite-link-row", varId: "urlRow", target: "@panel" },
+            { type: "input", id: "sessionUrl", attributes: { type: "text", readonly: "readonly", value: status.url }, target: "@urlRow" },
+            { type: "button", classes: "chip", text: "Copy", attributes: { type: "button" }, events: { click: () => { void navigator.clipboard?.writeText(status.url); } }, target: "@urlRow" }
+        ] : []),
         { type: "p", classes: "account-email", text: `${connected} ${connected === 1 ? "device" : "devices"} connected${view.current_cue ? ` · on cue ${view.current_cue}` : ""}`, target: "@panel" },
-        ...(status.discoverable
+        ...(status.discoverable || !hasSessionFeature(status.capabilities, "discovery")
             ? []
             : [{ type: "p", classes: "modal-error-message", text: "Other apps cannot find this session by themselves (is another ShowFlow running here?). They can join by address.", target: "@panel" }]),
 
@@ -158,7 +165,7 @@ export function panelContent(status: SessionStatus, qr: string, shownCodes: Read
             events: { click: async () => { if (await confirmEnd(status.show_name)) { await host.stopSession(id); actions.close(); } } }
         },
         {
-            type: "button", classes: ["btn", "btn-primary"], text: "Call from this computer", attributes: { type: "button" }, target: "@panelFooter",
+            type: "button", classes: ["btn", "btn-primary"], text: status.capabilities.host === "cloud" ? "Open caller view" : "Call from this computer", attributes: { type: "button" }, target: "@panelFooter",
             events: { click: () => { void host.openCallerWindow(id); } }
         }
     ];
@@ -173,8 +180,7 @@ async function confirmEnd(showName: string): Promise<boolean> {
     return answer !== null;
 }
 
-async function changeCode(sessionId: string, kind: AccessKind): Promise<void> {
-    const host = requireHost();
+async function changeCode(host: HostApi, sessionId: string, kind: AccessKind): Promise<void> {
     await dynamicPrompt({
         title: `Change the ${GATES[kind].codeLabel.toLowerCase()}`,
         confirmText: "Change",
@@ -191,8 +197,7 @@ async function changeCode(sessionId: string, kind: AccessKind): Promise<void> {
     });
 }
 
-async function generateCode(sessionId: string, kind: AccessKind, currentLength: number): Promise<void> {
-    const host = requireHost();
+async function generateCode(host: HostApi, sessionId: string, kind: AccessKind, currentLength: number): Promise<void> {
     await dynamicPrompt({
         title: `Generate a new ${GATES[kind].codeLabel.toLowerCase()}`,
         confirmText: "Generate",
@@ -212,8 +217,7 @@ async function generateCode(sessionId: string, kind: AccessKind, currentLength: 
 }
 
 /** Opens the management panel of a running session; it follows the session live. */
-export async function openSessionPanel(sessionId: string): Promise<void> {
-    const host = requireHost();
+export async function openSessionPanel(sessionId: string, host: HostApi = requireHost()): Promise<void> {
     const [status, qr] = await Promise.all([host.status(sessionId), host.qr(sessionId)]);
     const shownCodes = new Set<AccessKind>();
     let box: Box;
@@ -237,7 +241,7 @@ export async function openSessionPanel(sessionId: string): Promise<void> {
         box.refreshContent(panelContent(latest, qr, shownCodes, actions));
     };
     const actions: PanelActions = {
-        refresh: render, close,
+        host, refresh: render, close,
         toggleCode: kind => {
             if (!shownCodes.delete(kind)) shownCodes.add(kind);
             void render();

@@ -117,6 +117,16 @@
   box-sizing: border-box;
 }
 
+/* Non-fullscreen hover boxes (e.g. the session panel) scroll their content like prompts do,
+   instead of clipping whatever does not fit the screen. */
+.box-container:not(.fullscreen) .modal-content {
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+  padding: 1.25rem;
+  box-sizing: border-box;
+}
+
 .dialog-box.fullscreen .modal-content {
   overflow: hidden !important; /* Disables whole-dialog scrolling */
   height: auto !important;

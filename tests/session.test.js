@@ -37,7 +37,7 @@ test("session socket routes messages by command and rejects unknown ones", () =>
 });
 
 const welcome = {
-    command: "welcome", protocol: 2, session_id: "s1", show_id: "show-1", nonce: "n",
+    command: "welcome", protocol: 3, session_id: "s1", show_id: "show-1", nonce: "n",
     policy: { open: false, code: true, request: false, account: false },
     view_policy: { open: true, code: false, request: false, account: false }
 };

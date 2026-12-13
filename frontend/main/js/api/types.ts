@@ -1,4 +1,4 @@
-import type { AccessKind, AccessSettings, AccessMethod } from "/shared/js/session_types";
+import type { AccessKind, AccessSettings, AccessMethod, HostKind, SessionCapabilities } from "/shared/js/session_types";
 import type { Change, Op } from "/shared/js/sync_types";
 import type {
     ScenarioLine, ScenarioLineComment, Show, ShowDetails, ShowRole
@@ -141,6 +141,8 @@ export interface SessionStatus extends SessionInfo {
     account_ready: boolean;
     /** Other apps on the network can find this session without typing its address. */
     discoverable: boolean;
+    /** What the host of this session can do. Controls follow it, whatever the device could do. */
+    capabilities: SessionCapabilities;
 }
 
 /** A session running on another computer on the network. */
@@ -160,6 +162,8 @@ export interface DiscoveryApi {
 
 /** Hosting live sessions (show logic). Only exists where `sessionHost` is available. */
 export interface HostApi {
+    /** Where the sessions run: on this computer, or in the cloud. */
+    readonly kind: HostKind;
     /** Starts at once, with the show's settings. */
     startSession(showId: string): Promise<SessionInfo>;
     listSessions(): Promise<SessionInfo[]>;
@@ -172,6 +176,7 @@ export interface HostApi {
     removeDevice(sessionId: string, clientId: string): Promise<void>;
     revokeCaller(sessionId: string, grantId: string): Promise<void>;
     openCallerWindow(sessionId: string): Promise<void>;
+    /** The join code as an svg, or an empty string where the host offers none. */
     qr(sessionId: string): Promise<string>;
     /** Who may join and call a show: what was saved, or the defaults. */
     settings(showId: string): Promise<AccessSettings>;
