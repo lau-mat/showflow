@@ -33,9 +33,28 @@ pub enum SessionFeature {
     OfflineOperation,
     /// AI analysis of the running show. Which hosts have it depends on their hardware.
     Ai,
+    /// Answers `ping`, takes `catch_up` and says `session_ended`: a device can tell a lost network
+    /// from an ended show, step on by itself meanwhile and fall back in line.
+    Resync,
     #[serde(other)]
     Unknown,
 }
+
+/// Whether a session is the real show or a rehearsal. Chosen once, when the session starts, and
+/// never changed: a rehearsal cannot become the show (end it and start a live session). Only
+/// live sessions are ever billed; a rehearsal is free, and deliberately unfit to run a show:
+/// it carries a badge on every screen and runs out of time (`REHEARSAL_MAX_SECONDS`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    #[default]
+    Live,
+    Rehearsal,
+}
+
+/// How long a rehearsal may be run before it must be started again (hosts may allow less or
+/// more through configuration; this is the default of the app).
+pub const REHEARSAL_MAX_SECONDS: f64 = 12.0 * 3600.0;
 
 /// What the host of a session offers. Chosen by the host when it creates the session and sent to
 /// every client in `welcome`.
@@ -43,22 +62,34 @@ pub enum SessionFeature {
 pub struct SessionCapabilities {
     pub host: HostKind,
     pub features: Vec<SessionFeature>,
+    /// Absent from hosts that predate rehearsals: those only run live shows.
+    #[serde(default)]
+    pub mode: SessionMode,
 }
 
 impl SessionCapabilities {
     pub fn new(host: HostKind, features: &[SessionFeature]) -> Self {
-        Self { host, features: features.to_vec() }
+        Self { host, features: features.to_vec(), mode: SessionMode::Live }
+    }
+
+    pub fn with_mode(mut self, mode: SessionMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn is_rehearsal(&self) -> bool {
+        self.mode == SessionMode::Rehearsal
     }
 
     /// The baseline of a session run by a desktop app. The app adds what its platform can do
     /// (for example `Ai`).
     pub fn desktop() -> Self {
-        Self::new(HostKind::Desktop, &[SessionFeature::Discovery, SessionFeature::AccountAccess, SessionFeature::OfflineOperation])
+        Self::new(HostKind::Desktop, &[SessionFeature::Discovery, SessionFeature::AccountAccess, SessionFeature::OfflineOperation, SessionFeature::Resync])
     }
 
     /// A session run by the cloud backend: no AI, no local network, no offline use.
     pub fn cloud() -> Self {
-        Self::new(HostKind::Cloud, &[SessionFeature::AccountAccess])
+        Self::new(HostKind::Cloud, &[SessionFeature::AccountAccess, SessionFeature::Resync])
     }
 
     pub fn has(&self, feature: SessionFeature) -> bool {
@@ -186,6 +217,12 @@ pub enum ClientMessage {
     NextCue { from_cue: Option<i64> },
     PreviousCue { from_cue: Option<i64> },
     JumpToCue { cue_number: i64 },
+    /// A caller who stepped on while the network was gone brings the show along: it was on
+    /// `from_cue` then, and has been on `cue_number` for `elapsed` seconds. Ignored if the show
+    /// moved in the meantime.
+    CatchUp { from_cue: Option<i64>, cue_number: i64, elapsed: f64 },
+    /// Is the connection still there? Answered with `pong`.
+    Ping,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,12 +259,25 @@ pub struct SessionSnapshot {
     pub current_cue: Option<i64>,
     pub show_started_at: Option<f64>,
     pub cue_started_at: Option<f64>,
+    /// Every time the show moved to a cue, in order: how a run went compared with the plan.
+    #[serde(default)]
+    pub run_log: Vec<CueMark>,
     pub joined_users: Vec<JoinedUser>,
+}
+
+/// The show moved to `cue` (1-based) at `at` (epoch seconds).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct CueMark {
+    pub cue: i64,
+    pub at: f64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum ServerMessage {
+    Pong,
+    /// The host ended the session: there is nothing to reconnect to.
+    SessionEnded,
     /// First message on every connection. `nonce` is fresh per connection (account proofs sign
     /// it). `policy` is for the caller role. With an open `view_policy` the device is already in.
     Welcome {
@@ -312,13 +362,17 @@ mod tests {
     #[test]
     fn capabilities_differ_per_host_and_unknown_features_are_tolerated() {
         assert!(SessionCapabilities::desktop().has(SessionFeature::Discovery));
+        // A host from before rehearsals sends no mode: it runs live shows.
+        let old: SessionCapabilities = serde_json::from_value(json!({"host": "desktop", "features": []})).unwrap();
+        assert_eq!(old.mode, SessionMode::Live);
+        assert!(SessionCapabilities::cloud().with_mode(SessionMode::Rehearsal).is_rehearsal());
         let cloud = SessionCapabilities::cloud();
         assert!(!cloud.has(SessionFeature::Discovery) && !cloud.has(SessionFeature::Ai) && !cloud.has(SessionFeature::OfflineOperation));
         assert!(cloud.has(SessionFeature::AccountAccess));
         let newer: SessionCapabilities = serde_json::from_value(json!({"host": "cloud", "features": ["account_access", "quantum"]})).unwrap();
         assert_eq!(newer.features, vec![SessionFeature::AccountAccess, SessionFeature::Unknown]);
         assert!(!newer.has(SessionFeature::Unknown));
-        assert_eq!(serde_json::to_value(&cloud).unwrap(), json!({"host": "cloud", "features": ["account_access"]}));
+        assert_eq!(serde_json::to_value(&cloud).unwrap(), json!({"host": "cloud", "features": ["account_access", "resync"], "mode": "live"}));
     }
 
     #[test]

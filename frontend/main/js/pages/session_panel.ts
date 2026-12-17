@@ -3,7 +3,7 @@
 // IPC; nothing on the session's network socket can manage a session.
 import { codeProblem, MAX_CODE_CHARS, MIN_CODE_CHARS } from "/shared/js/caller_code";
 import { addHoverBox, dynamicPrompt, type ElementDefinition } from "/shared/js/dynamic_generator";
-import { hasSessionFeature, type AccessKind, type AccessMethod } from "/shared/js/session_types";
+import { hasSessionFeature, isRehearsal, type AccessKind, type AccessMethod, type SessionMode } from "/shared/js/session_types";
 import type { Show } from "/shared/js/show_types";
 import type { HostApi, SessionStatus } from "../api/types";
 import { accessField, accessWarning, codeAttributes, gateCode, GATES, modeOf, requireHost, withMode, type AccessMode } from "./session_settings";
@@ -15,9 +15,9 @@ const METHOD_LABELS: Record<AccessMethod, string> = {
 };
 
 /** Starts a session at once with the show's settings. Returns its id, or null if it failed. */
-export async function startShowSession(show: Pick<Show, "id" | "name">, host: HostApi = requireHost()): Promise<string | null> {
+export async function startShowSession(show: Pick<Show, "id" | "name">, host: HostApi = requireHost(), mode?: SessionMode): Promise<string | null> {
     try {
-        return (await host.startSession(show.id)).session_id;
+        return (await (mode ? host.startSession(show.id, mode) : host.startSession(show.id))).session_id;
     } catch (error) {
         await dynamicPrompt({
             title: `Could not start “${show.name}”`,
@@ -132,6 +132,18 @@ export function panelContent(status: SessionStatus, qr: string, shownCodes: Read
 
     return [
         { type: "div", classes: "account-body", varId: "panel" },
+        // The ways into the show, first so they are there without scrolling: watching it, or calling it.
+        { type: "div", classes: "panel-open", varId: "openRow", target: "@panel" },
+        {
+            type: "button", classes: ["btn", "btn-primary"], text: "Open session", target: "@openRow",
+            attributes: { type: "button", title: "The show view, without calling" },
+            events: { click: () => { void host.openSessionWindow(id); } }
+        },
+        {
+            type: "button", classes: "btn", text: status.capabilities.host === "cloud" ? "Open caller view" : "Call from this computer", target: "@openRow",
+            attributes: { type: "button" },
+            events: { click: () => { void host.openCallerWindow(id); } }
+        },
         // Requests come first: someone is waiting.
         ...requests,
         { type: "h3", text: "Join", target: "@panel" },
@@ -163,10 +175,6 @@ export function panelContent(status: SessionStatus, qr: string, shownCodes: Read
         {
             type: "button", classes: ["btn", "btn-outline-danger"], text: "End session", attributes: { type: "button" }, target: "@panelFooter",
             events: { click: async () => { if (await confirmEnd(status.show_name)) { await host.stopSession(id); actions.close(); } } }
-        },
-        {
-            type: "button", classes: ["btn", "btn-primary"], text: status.capabilities.host === "cloud" ? "Open caller view" : "Call from this computer", attributes: { type: "button" }, target: "@panelFooter",
-            events: { click: () => { void host.openCallerWindow(id); } }
         }
     ];
 }
@@ -248,7 +256,7 @@ export async function openSessionPanel(sessionId: string, host: HostApi = requir
         }
     };
 
-    box = addHoverBox(null, `Session — ${status.show_name}`, panelContent(status, qr, shownCodes, actions), { width: "560px", height: "auto" });
+    box = addHoverBox(null, `${isRehearsal(status.capabilities) ? "Rehearsal" : "Session"} — ${status.show_name}`, panelContent(status, qr, shownCodes, actions), { width: "560px", height: "auto" });
     stopWatching = await host.onSessionUpdated(updated => {
         if (updated !== sessionId) return;
         if (isOpen()) void render();

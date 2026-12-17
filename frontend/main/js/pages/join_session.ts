@@ -8,8 +8,10 @@ import { getApi } from "../api";
 import type { FoundSession } from "../api/types";
 
 const LAST_KEY = "showflow.last_session_address";
-/** Pause between searches (a search itself listens for about a second). */
-const SEARCH_EVERY_MS = 3000;
+/** Pause between searches (a search itself listens for under a second). */
+const SEARCH_EVERY_MS = 1000;
+/** A session stays listed through this many unanswered searches: Wi-Fi drops broadcasts. */
+const KEEP_THROUGH_MISSES = 3;
 
 type Storage = Pick<globalThis.Storage, "getItem" | "setItem">;
 
@@ -105,12 +107,23 @@ export interface WatchDeps {
 export async function watchSessions(deps: WatchDeps): Promise<void> {
     const schedule = deps.schedule ?? ((callback, ms) => setTimeout(callback, ms));
     let shown: string | null = null;
+    const known = new Map<string, { session: FoundSession; missed: number }>();
+    /** What is on offer: this search's answers, and recent ones that only just went quiet. */
+    const remember = (found: FoundSession[]): FoundSession[] => {
+        for (const entry of known.values()) entry.missed++;
+        for (const session of found) known.set(session.session_id, { session, missed: 0 });
+        for (const [id, entry] of known) if (entry.missed > KEEP_THROUGH_MISSES) known.delete(id);
+        // The same stable order the search itself uses, so rows do not jump around.
+        return [...known.values()].map(entry => entry.session).sort((a, b) =>
+            a.show_name.localeCompare(b.show_name) || a.host.localeCompare(b.host) || a.port - b.port);
+    };
     const round = async (): Promise<void> => {
         if (!deps.alive()) return;
         if (!deps.hidden()) {
             try {
-                const found = await deps.find();
+                const answered = await deps.find();
                 if (!deps.alive()) return;
+                const found = remember(answered);
                 deps.problem(null);
                 // Redrawing an unchanged list would only take the focus and hover away.
                 const next = JSON.stringify(found);
@@ -119,6 +132,8 @@ export async function watchSessions(deps: WatchDeps): Promise<void> {
                     deps.show(found);
                 }
             } catch (error) {
+                // The status line now shows the problem: draw the list and its status again after it.
+                shown = null;
                 deps.problem(error instanceof Error ? error.message : String(error));
             }
         }

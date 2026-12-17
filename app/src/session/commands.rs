@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use protocol::discovery::DISCOVERY_PORT;
-use protocol::session::{AccessKind, AccessPolicy, AccessSettings};
+use protocol::session::{AccessKind, AccessPolicy, AccessSettings, SessionMode};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -62,6 +62,10 @@ fn window_label(session_id: &str) -> String {
     format!("session-manager-{session_id}")
 }
 
+fn view_window_label(session_id: &str) -> String {
+    format!("session-view-{session_id}")
+}
+
 /// What was last set for this show, or the defaults (anyone joins, calling is approved).
 pub fn load_settings(conn: &Connection, show_id: &str) -> Result<AccessSettings, String> {
     let row = conn
@@ -100,11 +104,29 @@ fn remember(db: &DbState, session: &RunningSession) -> Result<(), String> {
     save_settings(&conn, &session.show_id, &settings)
 }
 
-/// Starts at once, with the show's settings as they are.
+/// The one place that decides whether a *live* session may start on this computer; rehearsals
+/// never ask. Local live sessions are not free, but nothing is charged for yet, so all are
+/// allowed. Payments attach here (the cloud has the same question in `hosted_session.rs`).
+fn ensure_live_allowed(_show_id: &str) -> Result<(), String> {
+    Ok(())
+}
+
+/// Starts at once, with the show's settings as they are. `mode` is the real show (the default)
+/// or a rehearsal, and cannot be changed once the session runs.
 #[tauri::command]
-pub async fn start_session(show_id: String, sessions: State<'_, Sessions>, db: State<'_, DbState>, app: AppHandle) -> Result<SessionInfo, String> {
+pub async fn start_session(
+    show_id: String,
+    mode: Option<SessionMode>,
+    sessions: State<'_, Sessions>,
+    db: State<'_, DbState>,
+    app: AppHandle,
+) -> Result<SessionInfo, String> {
     if cfg!(mobile) {
         return Err("Hosting a session is not available on this platform".into());
+    }
+    let mode = mode.unwrap_or_default();
+    if mode == SessionMode::Live {
+        ensure_live_allowed(&show_id)?;
     }
     let (show_name, settings) = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
@@ -114,7 +136,7 @@ pub async fn start_session(show_id: String, sessions: State<'_, Sessions>, db: S
         let _ = app.emit("session-updated", session_id);
     });
     let session = sessions
-        .start(&show_id, show_name, settings, db.0.clone(), PortRange::from_env(), on_change.clone())
+        .start(&show_id, show_name, settings, mode, db.0.clone(), PortRange::from_env(), on_change.clone())
         .await?;
     // Generated codes are kept, so they stay the same next time.
     remember(&db, &session)?;
@@ -142,8 +164,10 @@ pub async fn session_status(session_id: String, sessions: State<'_, Sessions>, d
 #[tauri::command]
 pub async fn stop_session(session_id: String, sessions: State<'_, Sessions>, app: AppHandle) -> Result<(), String> {
     sessions.stop(&session_id).await?;
-    if let Some(window) = app.get_webview_window(&window_label(&session_id)) {
-        let _ = window.close();
+    for label in [window_label(&session_id), view_window_label(&session_id)] {
+        if let Some(window) = app.get_webview_window(&label) {
+            let _ = window.close();
+        }
     }
     let _ = app.emit("session-updated", &session_id);
     Ok(())
@@ -197,15 +221,26 @@ pub async fn revoke_caller(session_id: String, grant_id: String, sessions: State
 #[tauri::command]
 pub async fn open_caller_window(session_id: String, sessions: State<'_, Sessions>, app: AppHandle) -> Result<(), String> {
     let session = sessions.get(&session_id).await?;
-    let label = window_label(&session_id);
+    open_session_page(&app, &session, window_label(&session_id), "session/session.html", "Show caller")
+}
+
+/// The show view everyone else sees, on the host computer: watching, without calling.
+#[tauri::command]
+pub async fn open_session_window(session_id: String, sessions: State<'_, Sessions>, app: AppHandle) -> Result<(), String> {
+    let session = sessions.get(&session_id).await?;
+    open_session_page(&app, &session, view_window_label(&session_id), "session/client.html", "Session")
+}
+
+/// A window of this computer's own on one of its sessions; focuses it if it is open already.
+fn open_session_page(app: &AppHandle, session: &RunningSession, label: String, page: &str, title: &str) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window(&label) {
         return existing.set_focus().map_err(|e| e.to_string());
     }
     let config = serde_json::json!({ "sessionId": session.session_id, "host": "127.0.0.1", "ws": session.ws_port, "isHost": true });
-    WebviewWindowBuilder::new(&app, label, WebviewUrl::App("session/session.html".into()))
-        .title(format!("Show caller — {}", session.show_name))
+    WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
+        .title(format!("{title} — {}", session.show_name))
         .inner_size(1024.0, 768.0)
-        // Tells the page where its session is; the secret that makes it the caller is fetched
+        // Tells the page where its session is; the secret that makes it the host's is fetched
         // separately through IPC.
         .initialization_script(&format!("window.__SHOWFLOW_SESSION__ = {config};"))
         .build()
@@ -216,8 +251,8 @@ pub async fn open_caller_window(session_id: String, sessions: State<'_, Sessions
 /// The secret that lets this computer's caller window call. Only that window may ask for it.
 #[tauri::command]
 pub async fn caller_host_token(session_id: String, window: WebviewWindow, sessions: State<'_, Sessions>) -> Result<String, String> {
-    if window.label() != window_label(&session_id) {
-        return Err("Only the session's caller window may ask for this".into());
+    if window.label() != window_label(&session_id) && window.label() != view_window_label(&session_id) {
+        return Err("Only the session's own windows may ask for this".into());
     }
     Ok(sessions.get(&session_id).await?.inspect(|logic| logic.host_token().to_owned()))
 }

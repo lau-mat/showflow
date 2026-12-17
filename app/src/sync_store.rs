@@ -148,6 +148,7 @@ pub fn apply_changes(conn: &mut Connection, show_id: &str, changes: &[Change], r
 pub fn forget_show(conn: &mut Connection, show_id: &str) -> Result<(), String> {
     let tx = conn.transaction().map_err(err)?;
     tx.execute("DELETE FROM show_scenario_line_comment WHERE line_id IN (SELECT scenario_line_id FROM show_scenario_line WHERE show_id = ?1)", [show_id]).map_err(err)?;
+    tx.execute("DELETE FROM show_notes WHERE show_id = ?1", [show_id]).map_err(err)?;
     tx.execute("DELETE FROM show_scenario_line WHERE show_id = ?1", [show_id]).map_err(err)?;
     tx.execute("DELETE FROM show_roles WHERE show_id = ?1", [show_id]).map_err(err)?;
     tx.execute("DELETE FROM shows WHERE show_id = ?1", [show_id]).map_err(err)?;
@@ -174,6 +175,7 @@ pub fn adopt_account(conn: &mut Connection, user_id: &str) -> Result<usize, Stri
     tx.execute("DELETE FROM outbox WHERE show_id IN (SELECT show_id FROM shows WHERE owner_account IS NULL)", []).map_err(err)?;
     for show_id in &unowned {
         tx.execute("UPDATE shows SET owner_account = ?1 WHERE show_id = ?2", params![user_id, show_id]).map_err(err)?;
+        tx.execute("UPDATE show_notes SET author = ?1 WHERE show_id = ?2 AND author IS NULL", params![user_id, show_id]).map_err(err)?;
         enqueue_snapshot(&tx, show_id)?;
     }
     tx.commit().map_err(err)?;
@@ -251,6 +253,22 @@ fn enqueue_snapshot(tx: &Transaction, show_id: &str) -> Result<(), String> {
         .map_err(err)?;
     for (id, line_id, role_id, comment) in comments {
         queue(EntityKind::Comment, &id, json!({ "line_id": line_id, "role_id": role_id, "comment": comment }))?;
+    }
+
+    // The account's own notes (just adopted from the time before accounts).
+    let notes: Vec<(String, String, String)> = tx
+        .prepare(
+            "SELECT n.note_id, n.line_id, n.comment FROM show_notes n
+             JOIN show_scenario_line l ON l.scenario_line_id = n.line_id
+             WHERE n.show_id = ?1 AND n.deleted_at IS NULL AND l.deleted_at IS NULL ORDER BY n.rowid",
+        )
+        .map_err(err)?
+        .query_map([show_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
+    for (id, line_id, comment) in notes {
+        queue(EntityKind::Note, &id, json!({ "line_id": line_id, "comment": comment }))?;
     }
     Ok(())
 }
@@ -444,6 +462,7 @@ mod tests {
         conn.execute("INSERT INTO show_roles (role_id, show_id, role_name) VALUES (?1, ?2, 'Audio')", [&role, &show]).unwrap();
         conn.execute("INSERT INTO show_scenario_line (scenario_line_id, show_id, scenario_line_position, scenario_line_name, scenario_line_note, scenario_line_duration) VALUES (?1, ?2, 'k000001V', 'Opening', 'n', 30)", [&line, &show]).unwrap();
         conn.execute("INSERT INTO show_scenario_line_comment (id, line_id, role_id, comment) VALUES (?1, ?2, ?3, 'hi')", [&Uuid::new_v4().to_string(), &line, &role]).unwrap();
+        conn.execute("INSERT INTO show_notes (note_id, show_id, author, line_id, comment) VALUES (?1, ?2, NULL, ?3, 'mine')", [&Uuid::new_v4().to_string(), &show, &line]).unwrap();
         // And one that was already deleted: not worth uploading.
         let gone = Uuid::new_v4().to_string();
         conn.execute("INSERT INTO shows (show_id, show_name, show_time, deleted_at) VALUES (?1, 'Gone', 1, 5)", [&gone]).unwrap();
@@ -452,13 +471,14 @@ mod tests {
         conn.execute("UPDATE auth_state SET user_id = 'alice'", []).unwrap();
         let queued = pending(&conn, 100).unwrap();
         let kinds: Vec<EntityKind> = queued.iter().map(|p| p.op.entity).collect();
-        assert_eq!(kinds, [EntityKind::Show, EntityKind::Role, EntityKind::Line, EntityKind::Comment]);
+        assert_eq!(kinds, [EntityKind::Show, EntityKind::Role, EntityKind::Line, EntityKind::Comment, EntityKind::Note]);
+        assert_eq!(crate::store::list_notes(&conn, &show, Some("alice")).unwrap().len(), 1, "the note became alice's");
         assert!(queued.iter().all(|p| p.show_id == show && p.op.validate_create().is_ok()));
         assert_eq!(queued[2].op.fields["position"], "k000001V");
         assert_eq!(crate::store::list_shows(&conn, Some("alice")).unwrap().len(), 1);
 
         // Signing in again changes nothing: the shows are owned now.
         assert_eq!(adopt_account(&mut conn, "alice").unwrap(), 0);
-        assert_eq!(pending(&conn, 100).unwrap().len(), 4);
+        assert_eq!(pending(&conn, 100).unwrap().len(), 5);
     }
 }

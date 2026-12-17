@@ -1,4 +1,5 @@
 use super::*;
+use protocol::session::SessionMode;
 
 const HOST: &str = "host-secret";
 const CODE: &str = "3FA9C1";
@@ -547,7 +548,9 @@ fn a_join_token_survives_a_reload_and_a_caller_token_or_the_host_gets_in_too() {
     assert!(l.is_admitted("4") && shows_anything(&effects, "4"));
     connect(&mut l, "5");
     assert!(!shows_anything(&claim(&mut l, "5", Claim::Host { token: "guess".into() }), "5"));
-    assert_eq!(view_state(&join_claim(&mut l, "5", Claim::Host { token: HOST.into() }), "5"), Some(AccessState::Denied));
+    // The secret also opens the door for watching only (the host's show view): it already could
+    // get in by calling, so this gives it nothing more.
+    assert_eq!(view_state(&join_claim(&mut l, "5", Claim::Host { token: HOST.into() }), "5"), Some(AccessState::Granted));
 
     // A caller who only had their caller token leaves the session when they stop calling.
     let released = l.handle("3", ClientMessage::ReleaseCaller, 1.0);
@@ -647,4 +650,96 @@ fn a_restarted_host_puts_the_show_back_where_it_was() {
     l.restore_cue(Some(4), Some(100.0), Some(250.5));
     let snapshot = l.snapshot();
     assert_eq!((snapshot.current_cue, snapshot.show_started_at, snapshot.cue_started_at), (Some(4), Some(100.0), Some(250.5)));
+}
+
+fn caller_in(logic: &mut SessionLogic) {
+    connect(logic, "1");
+    grant(logic, "1", open_claim("Ann"));
+}
+
+fn next(logic: &mut SessionLogic, from: Option<i64>, now: f64) -> Vec<Effect> {
+    logic.handle("1", ClientMessage::NextCue { from_cue: from }, now)
+}
+
+#[test]
+fn every_move_of_the_show_is_logged_for_the_run_through() {
+    let mut logic = logic(open_door());
+    caller_in(&mut logic);
+    next(&mut logic, None, 1000.0);
+    next(&mut logic, Some(1), 1030.0);
+    logic.handle("1", ClientMessage::PreviousCue { from_cue: Some(2) }, 1041.0);
+    logic.handle("1", ClientMessage::JumpToCue { cue_number: 5 }, 1050.0);
+    // A stale press moves nothing and so logs nothing.
+    next(&mut logic, Some(1), 1060.0);
+    let marks: Vec<(i64, f64)> = logic.snapshot().run_log.iter().map(|m| (m.cue, m.at)).collect();
+    assert_eq!(marks, vec![(1, 1000.0), (2, 1030.0), (1, 1041.0), (5, 1050.0)]);
+}
+
+#[test]
+fn a_rehearsal_runs_out_of_time_and_a_live_session_does_not() {
+    let mut rehearsal = logic(open_door());
+    rehearsal.set_capabilities(SessionCapabilities::desktop().with_mode(SessionMode::Rehearsal));
+    rehearsal.set_rehearsal_limit(3600.0);
+    caller_in(&mut rehearsal);
+    assert_eq!(cue_of(&next(&mut rehearsal, None, 1000.0)).map(|c| c.0), Some(1));
+    assert_eq!(cue_of(&next(&mut rehearsal, Some(1), 4600.0)).map(|c| c.0), Some(2), "right at the limit is still fine");
+    let late = next(&mut rehearsal, Some(2), 4601.0);
+    assert!(cue_of(&late).is_none(), "{late:?}");
+    assert!(late.iter().any(|e| matches!(e, Effect::Send(_, ServerMessage::Error { message }) if message.contains("run out of time"))));
+    let jump = rehearsal.handle("1", ClientMessage::JumpToCue { cue_number: 4 }, 4601.0);
+    assert!(cue_of(&jump).is_none());
+
+    let mut live = logic(open_door());
+    live.set_rehearsal_limit(1.0);
+    caller_in(&mut live);
+    next(&mut live, None, 1000.0);
+    assert_eq!(cue_of(&next(&mut live, Some(1), 900_000.0)).map(|c| c.0), Some(2));
+}
+
+#[test]
+fn the_mode_cannot_change_once_the_show_has_started() {
+    let mut logic = logic(open_door());
+    logic.set_capabilities(SessionCapabilities::desktop().with_mode(SessionMode::Rehearsal));
+    assert!(logic.capabilities().is_rehearsal(), "settable before the show starts");
+    caller_in(&mut logic);
+    next(&mut logic, None, 1000.0);
+    logic.set_capabilities(SessionCapabilities::desktop().with_mode(SessionMode::Live));
+    assert!(logic.capabilities().is_rehearsal(), "a rehearsal never becomes the show");
+}
+
+#[test]
+fn the_host_secret_opens_a_closed_session_for_watching_without_making_it_a_caller() {
+    // Nobody else can get in at all.
+    let mut logic = start(settings(AccessPolicy::default(), AccessPolicy::default()));
+    connect(&mut logic, "1");
+    let denied = logic.handle("1", ClientMessage::RequestView { claim: Claim::Host { token: "guess".into() } }, 100.0);
+    assert!(denied.iter().any(|e| matches!(e, Effect::Send(_, ServerMessage::ViewStatus { state: AccessState::Denied, .. }))), "{denied:?}");
+    let granted = logic.handle("1", ClientMessage::RequestView { claim: Claim::Host { token: HOST.into() } }, 100.0);
+    assert!(granted.iter().any(|e| matches!(e, Effect::Send(_, ServerMessage::ViewStatus { state: AccessState::Granted, .. }))), "{granted:?}");
+    assert!(logic.snapshot().joined_users.is_empty());
+    // Watching is not calling: the show does not move for this window.
+    let press = logic.handle("1", ClientMessage::NextCue { from_cue: None }, 101.0);
+    assert!(cue_of(&press).is_none(), "{press:?}");
+}
+
+#[test]
+fn a_caller_who_stepped_on_offline_brings_the_show_along_unless_it_moved() {
+    let mut logic = start(settings(AccessPolicy { open: true, ..Default::default() }, AccessPolicy { open: true, ..Default::default() }));
+    connect(&mut logic, "1");
+    claim(&mut logic, "1", Claim::Open { name: "Ann".into() });
+    logic.handle("1", ClientMessage::NextCue { from_cue: None }, 100.0);
+    // Offline from cue 1; went to cue 3, forty seconds ago.
+    let caught = logic.handle("1", ClientMessage::CatchUp { from_cue: Some(1), cue_number: 3, elapsed: 40.0 }, 200.0);
+    assert_eq!(cue_of(&caught).map(|c| c.0), Some(3));
+    assert_eq!(logic.snapshot().cue_started_at, Some(160.0));
+    // Somebody else moved the show meanwhile: the device's own walk is dropped.
+    let stale = logic.handle("1", ClientMessage::CatchUp { from_cue: Some(1), cue_number: 2, elapsed: 1.0 }, 201.0);
+    assert!(stale.is_empty(), "{stale:?}");
+    // A wild claim about time cannot put a cue before the one before it.
+    logic.handle("1", ClientMessage::CatchUp { from_cue: Some(3), cue_number: 4, elapsed: 1e12 }, 202.0);
+    assert_eq!(logic.snapshot().cue_started_at, Some(160.0));
+    // Watching devices cannot.
+    connect(&mut logic, "2");
+    let refused = logic.handle("2", ClientMessage::CatchUp { from_cue: Some(4), cue_number: 9, elapsed: 0.0 }, 203.0);
+    assert!(cue_of(&refused).is_none(), "{refused:?}");
 }

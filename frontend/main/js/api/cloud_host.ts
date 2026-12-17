@@ -59,11 +59,16 @@ export function createCloudHostApi(client: RestClient, options: CloudHostOptions
         }
     };
 
+    const openPage = (page: string, sessionId: string): void => {
+        if (!options.publicUrl) throw new Error("This build does not know the web address of ShowFlow (VITE_PUBLIC_URL).");
+        (options.open ?? (url => { window.open(url, "_blank", "noopener"); }))(`${options.publicUrl}/session/${page}?cloud=${sessionId}`);
+    };
+
     return {
         kind: "cloud",
-        async startSession(showId) {
+        async startSession(showId, mode) {
             const settings = remembered.get(showId) ?? CLOUD_DEFAULT_SETTINGS;
-            return infoOf(await call<CloudSession>(`shows/${showId}/session`, "POST", { settings }));
+            return infoOf(await call<CloudSession>(`shows/${showId}/session`, "POST", mode ? { settings, mode } : { settings }));
         },
         async listSessions() {
             return (await call<CloudSession[]>("sessions")).map(infoOf);
@@ -89,9 +94,11 @@ export function createCloudHostApi(client: RestClient, options: CloudHostOptions
         async revokeCaller(sessionId, grantId) {
             await call(`sessions/${sessionId}/grants/${encodeURIComponent(grantId)}`, "DELETE");
         },
+        async openSessionWindow(sessionId) {
+            openPage("client.html", sessionId);
+        },
         async openCallerWindow(sessionId) {
-            if (!options.publicUrl) throw new Error("This build does not know the web address of ShowFlow (VITE_PUBLIC_URL).");
-            (options.open ?? (url => { window.open(url, "_blank", "noopener"); }))(`${options.publicUrl}/session/session.html?cloud=${sessionId}`);
+            openPage("session.html", sessionId);
         },
         async qr() {
             return "";

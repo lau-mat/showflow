@@ -108,6 +108,7 @@ test("deleting a line reloads show data to recalculate following starts", async 
         data: {
             subscribe: () => () => {},
             deleteLine: async (showId, id) => calls.push(["delete_line", showId, id]),
+            getNotes: async () => [],
             getShowDetails: async id => { calls.push(["get_show_details", id]); return data; }
         }
     });
@@ -168,6 +169,7 @@ test("the show details dialog starts from the show and saves only what changed",
         data: {
             subscribe: () => () => {},
             getShowDetails: async () => { loads++; return data; },
+            getNotes: async () => [],
             editShow: async (showId, changes) => edits.push([showId, changes])
         }
     });
@@ -198,4 +200,11 @@ test("the show details dialog starts from the show and saves only what changed",
     globalThis.__dynamicPrompt = async () => ({ showName: "  Test show  ", showTime: String(data.show.time + 3600) });
     await click();
     assert.deepEqual(edits.at(-1), ["show-7", { time: data.show.time + 3600 }]);
+});
+
+test("every role can keep private notes, and they are shown apart from the comments", () => {
+    for (const role of ["owner", "editor", "commenter", "viewer"]) {
+        const layout = editShow.buildEditShowLayout({ ...data, show: { ...data.show, role } });
+        assert.equal(layout.filter(item => item.file === "icons/private.svg").length, data.lines.length, role);
+    }
 });

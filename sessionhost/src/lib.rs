@@ -104,8 +104,17 @@ impl HostedSession {
 
     /// Ends the session: every connection is closed.
     pub fn stop(&self) {
+        {
+            // Said before the connections close, so devices do not take this for a lost network.
+            let mut clients = self.clients.lock().unwrap();
+            if let Ok(text) = serde_json::to_string(&ServerMessage::SessionEnded) {
+                for sender in clients.values() {
+                    let _ = sender.send(Message::Text(text.clone()));
+                }
+            }
+            clients.clear();
+        }
         let _ = self.shutdown.send(());
-        self.clients.lock().unwrap().clear();
     }
 
     /// Devices connected right now.
@@ -220,6 +229,7 @@ impl HostedSession {
                 },
                 received = read.next() => match received {
                     Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientMessage>(&text) {
+                        Ok(ClientMessage::Ping) => self.send(&id, &ServerMessage::Pong),
                         Ok(message) => self.apply(|logic| logic.handle(&id, message, now())),
                         Err(error) => self.send(&id, &ServerMessage::Error { message: format!("Invalid client message received: {error}") }),
                     },
@@ -227,6 +237,12 @@ impl HostedSession {
                     _ => break,
                 },
                 _ = shutdown.recv() => break,
+            }
+        }
+        // What was queued last (that the session ended) still goes out.
+        while let Ok(message) = outgoing.try_recv() {
+            if write.send(message).await.is_err() {
+                break;
             }
         }
         let _ = write.close().await;

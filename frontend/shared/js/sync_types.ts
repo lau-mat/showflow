@@ -1,7 +1,7 @@
 // Mirrors protocol/src/sync.rs: ops are the one way every edit travels, from the browser or the
 // app to the cloud, and changes are what the cloud hands back to everyone else.
 
-export type EntityKind = "show" | "role" | "line" | "comment";
+export type EntityKind = "show" | "role" | "line" | "comment" | "note";
 export type OpKind = "set" | "delete";
 
 /** "Insert right after `after`" (null: at the start). The server turns it into a position key. */

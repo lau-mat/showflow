@@ -1,0 +1,24 @@
+/* A rehearsal says so on every screen: free to run, and not meant for the real show. */
+.rehearsal-badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border: 1px solid var(--accent-color, #f59e0b);
+  border-radius: 4px;
+  color: var(--accent-color, #f59e0b);
+  background: transparent;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  white-space: nowrap;
+}
+
+/* How a finished cue went against the plan, in the cue list. */
+.ch-cue-delta {
+  flex: none;
+  margin-left: auto;
+  padding-left: 0.5rem;
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted, #93939e);
+}
+.ch-cue-delta.is-over { color: var(--error-color, #ef4444); }

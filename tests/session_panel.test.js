@@ -50,6 +50,13 @@ test("starting asks nothing", async () => {
     assert.deepEqual(host.calls, [["startSession", "show-1"]]);
 });
 
+test("a rehearsal is started on request, with nothing asked either", async () => {
+    const host = hostApi();
+    globalThis.__dynamicPrompt = async () => assert.fail("no dialog");
+    assert.equal(await panel.startShowSession(show, host, "rehearsal"), "s1");
+    assert.deepEqual(host.calls, [["startSession", "show-1", "rehearsal"]]);
+});
+
 test("a start that fails says why", async () => {
     hostApi({ startSession: async () => { throw "No two free ports between 47100 and 47199."; } });
     const seen = answering({});
@@ -213,7 +220,7 @@ test("a session in the cloud offers what the cloud can do: no QR, no 'only this 
     assert.ok(!elements.some(e => e.type === "svg" && e.sketch), "no QR code");
     assert.ok(elements.some(e => e.id === "sessionUrl"), "the link is there");
     assert.ok(!elements.some(e => /cannot find this session by themselves/.test(e.text ?? "")), "discovery is not offered, so it is not missed");
-    assert.ok(elements.some(e => e.text === "Open caller view"));
+    assert.ok(elements.some(e => e.text === "Open session") && elements.some(e => e.text === "Open caller view"));
     const dropdown = elements.find(e => e.id === "panel-view");
     assert.ok(!options(dropdown).includes("host"));
     // The same session on a computer keeps the choice and the QR.

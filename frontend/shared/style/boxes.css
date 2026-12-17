@@ -656,3 +656,21 @@ button, select, .chip, .choice-btn, .cal-day, .seg-btn, .cal-nav {
   text-decoration: none;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
 }
+
+/* This device is on its own: said for as long as it lasts, without blocking what is under it. */
+.session-offline {
+  position: fixed;
+  top: env(safe-area-inset-top, 0px);
+  left: 0;
+  right: 0;
+  z-index: 2900;
+  padding: 0.3rem 0.75rem;
+  pointer-events: none;
+  background-color: var(--accent-color, #f59e0b);
+  color: #000;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-align: center;
+}
+
+.session-ended .btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }

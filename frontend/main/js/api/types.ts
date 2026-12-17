@@ -1,7 +1,7 @@
-import type { AccessKind, AccessSettings, AccessMethod, HostKind, SessionCapabilities } from "/shared/js/session_types";
+import type { AccessKind, AccessSettings, AccessMethod, HostKind, SessionCapabilities, SessionMode } from "/shared/js/session_types";
 import type { Change, Op } from "/shared/js/sync_types";
 import type {
-    ScenarioLine, ScenarioLineComment, Show, ShowDetails, ShowRole
+    Note, ScenarioLine, ScenarioLineComment, Show, ShowDetails, ShowRole
 } from "/shared/js/show_types";
 
 /** Mirrors backend/src/auth.rs `UserView`. */
@@ -112,6 +112,11 @@ export interface DataApi {
     deleteLine(showId: string, lineId: string): Promise<void>;
     addComment(showId: string, lineId: string, roleId: string | null, comment: string): Promise<ScenarioLineComment>;
     editComment(showId: string, commentId: string, roleId: string | null, comment: string): Promise<void>;
+    /** The signed-in user's own notes on a show: private, whatever their role in it. */
+    getNotes(showId: string): Promise<Note[]>;
+    addNote(showId: string, lineId: string, comment: string): Promise<Note>;
+    editNote(showId: string, noteId: string, comment: string): Promise<void>;
+    deleteNote(showId: string, noteId: string): Promise<void>;
 }
 
 /** A running session on this computer (app/src/session/commands.rs). */
@@ -164,8 +169,11 @@ export interface DiscoveryApi {
 export interface HostApi {
     /** Where the sessions run: on this computer, or in the cloud. */
     readonly kind: HostKind;
-    /** Starts at once, with the show's settings. */
-    startSession(showId: string): Promise<SessionInfo>;
+    /**
+     * Starts at once, with the show's settings. `mode` is the real show (the default) or a
+     * rehearsal: free, and it runs out of time. It cannot be changed once the session runs.
+     */
+    startSession(showId: string, mode?: SessionMode): Promise<SessionInfo>;
     listSessions(): Promise<SessionInfo[]>;
     status(sessionId: string): Promise<SessionStatus>;
     stopSession(sessionId: string): Promise<void>;
@@ -175,6 +183,8 @@ export interface HostApi {
     /** Puts a device out of a protected session. */
     removeDevice(sessionId: string, clientId: string): Promise<void>;
     revokeCaller(sessionId: string, grantId: string): Promise<void>;
+    /** The show view (watching, not calling) for a session of this host. */
+    openSessionWindow(sessionId: string): Promise<void>;
     openCallerWindow(sessionId: string): Promise<void>;
     /** The join code as an svg, or an empty string where the host offers none. */
     qr(sessionId: string): Promise<string>;

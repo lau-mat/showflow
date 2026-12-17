@@ -115,13 +115,23 @@ function watching(results) {
 }
 
 test("the list keeps itself current, redrawing only when something changed", async () => {
-    const watch = watching([[], [found("Gala")], [found("Gala")], new Error("no network"), []]);
+    const watch = watching([[], [found("Gala")], [found("Gala")], new Error("no network"), [found("Gala")]]);
     await watch.started;
     for (let i = 0; i < 4; i++) await watch.tick();
     assert.equal(watch.searches, 5);
-    assert.deepEqual(watch.shown, [[], ["Gala"], []]);
+    // After a failed search the list is drawn again, even if nothing in it changed.
+    assert.deepEqual(watch.shown, [[], ["Gala"], ["Gala"]]);
     assert.deepEqual(watch.problems, [null, null, null, "no network", null]);
     assert.equal(watch.queued.length, 1, "one search at a time");
+});
+
+test("a lost answer does not drop a session from the list, but an ended one goes", async () => {
+    const watch = watching([[found("Gala")], [], [], [], [], []]);
+    await watch.started;
+    for (let i = 0; i < 3; i++) await watch.tick();
+    assert.deepEqual(watch.shown, [["Gala"]], "three unanswered searches are forgiven");
+    await watch.tick();
+    assert.deepEqual(watch.shown, [["Gala"], []]);
 });
 
 test("searching pauses while nobody looks and stops when the list is gone", async () => {

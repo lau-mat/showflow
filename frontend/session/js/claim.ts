@@ -30,7 +30,7 @@ export const pageNotice = {
 };
 
 /** The pages run inside the ShowFlow app (not in a plain browser). */
-const insideApp = (): boolean => "__TAURI_INTERNALS__" in window;
+export const insideApp = (): boolean => "__TAURI_INTERNALS__" in window;
 
 type SessionChallenge = Pick<ServerMessages["welcome"], "session_id" | "show_id" | "nonce"> & Partial<Pick<ServerMessages["welcome"], "capabilities">>;
 
@@ -39,6 +39,12 @@ type SessionChallenge = Pick<ServerMessages["welcome"], "session_id" | "show_id"
  * A browser gets one from its refresh cookie; null when nobody is signed in.
  */
 export async function cloudAccountClaim(request: typeof fetch = (input, init) => fetch(input, init)): Promise<Claim | null> {
+    const token = await cloudAccessToken(request);
+    return token ? { method: "account", pass: token, proof: "" } : null;
+}
+
+/** A fresh access token for whoever is signed in to this browser (via the refresh cookie), or null. */
+export async function cloudAccessToken(request: typeof fetch = (input, init) => fetch(input, init)): Promise<string | null> {
     try {
         const response = await request("/api/auth/refresh", {
             method: "POST",
@@ -48,7 +54,7 @@ export async function cloudAccountClaim(request: typeof fetch = (input, init) =>
         });
         if (!response.ok) return null;
         const { access_token } = await response.json() as { access_token?: string };
-        return access_token ? { method: "account", pass: access_token, proof: "" } : null;
+        return access_token ?? null;
     } catch {
         return null;
     }
@@ -330,16 +336,70 @@ export function mountAppBackLink(search: string = window.location.search): boole
     return true;
 }
 
-/** Connects to the session this page belongs to, and handles the connection dropping later. */
+/** What a page does when its connection comes and goes. */
+export interface ConnectionPage {
+    lost: () => void;
+    restored: () => void;
+    ended: () => void;
+    /** To name the show that ended. */
+    showName: () => string | undefined;
+}
+
+/** Stays on top for as long as this device is on its own. */
+function showOffline(offline: boolean): void {
+    document.querySelector(".session-offline")?.remove();
+    if (!offline) return;
+    dynamicGenerator({
+        type: "div", classes: "session-offline", attributes: { role: "status" },
+        text: "Offline: you are stepping on your own. You will fall back in line automatically."
+    }, document.body);
+}
+
+/** The last thing a page shows. */
+export function showEnded(showName: string | undefined, inAppPage: boolean = new URLSearchParams(window.location.search).has("host")): void {
+    hideGate();
+    showOffline(false);
+    document.querySelector(".session-notice")?.remove();
+    generateDynamic([
+        { type: "div", classes: ["view-gate", "session-ended"], varId: "gate" },
+        { type: "div", classes: "view-gate-card", target: "@gate", varId: "card", attributes: { role: "alert" } },
+        { type: "h1", text: "Session has ended", target: "@card" },
+        { type: "p", text: showName ? `“${showName}” is over. You can close this window.` : "You can close this window.", target: "@card" },
+        ...(inAppPage ? [{ type: "a", classes: "btn", text: "Back to ShowFlow", attributes: { href: "../index.html" }, target: "@card" }] : [])
+    ], document.body);
+}
+
+/** Connects to the session this page belongs to. */
 export async function openSessionSocket(): Promise<SessionSocket> {
     mountAppBackLink();
-    let socket: SessionSocket;
     try {
-        socket = await SessionSocket.open();
+        return await SessionSocket.open();
     } catch (error) {
         showNotice(error instanceof Error ? error.message : "Could not reach the session.", 0);
         throw error;
     }
-    socket.onClose(() => reconnectWhenPossible(async () => probeSession(await resolveSessionAddress())));
-    return socket;
+}
+
+/** Reconnects after a drop (Wi-Fi, a sleeping phone, a restarted host) without reloading. */
+export function stayConnected(socket: SessionSocket, page: ConnectionPage): void {
+    socket.watch({
+        probe: async () => {
+            const address = await resolveSessionAddress();
+            await probeSession(address);
+            return address;
+        },
+        lost: () => {
+            showOffline(true);
+            page.lost();
+        },
+        restored: () => {
+            showOffline(false);
+            showNotice("Back in sync.");
+            page.restored();
+        },
+        ended: () => {
+            page.ended();
+            showEnded(page.showName());
+        }
+    });
 }

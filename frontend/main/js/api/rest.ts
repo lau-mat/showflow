@@ -1,5 +1,5 @@
 import { newOp, type EntityKind, type Op, type OpResult, type Place, type PushResponse } from "/shared/js/sync_types";
-import type { Show, ShowDetails } from "/shared/js/show_types";
+import type { Note, Show, ShowDetails } from "/shared/js/show_types";
 import type { ChangeBus } from "../sync/bus";
 import { ApiError, NetworkError, type AuthApi, type AuthUser, type DataApi, type Device, type InviteInfo, type InvitePreview, type Invited, type Member, type ShareApi, type TokenResponse } from "./types";
 
@@ -171,6 +171,18 @@ export function createRestDataApi(client: RestClient, bus: ChangeBus): DataApi {
         },
         async editComment(showId, commentId, roleId, comment) {
             await setField(showId, "comment", commentId, { role_id: roleId, comment });
+        },
+        getNotes: showId => client.request<Note[]>(`shows/${showId}/notes`, { authorized: true }),
+        async addNote(showId, lineId, comment) {
+            const id = crypto.randomUUID();
+            await setField(showId, "note", id, { line_id: lineId, comment });
+            return { id, line_id: lineId, comment };
+        },
+        async editNote(showId, noteId, comment) {
+            await setField(showId, "note", noteId, { comment });
+        },
+        async deleteNote(showId, noteId) {
+            await pushOps(showId, [newOp("note", noteId, "delete")]);
         }
     };
 }

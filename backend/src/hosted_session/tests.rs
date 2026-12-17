@@ -342,3 +342,36 @@ async fn a_restarted_backend_brings_sessions_back_where_they_were(pool: PgPool) 
     assert!(ended.is_some());
     assert!(third.sessions.running.lock().await.is_empty());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires a disposable PostgreSQL DATABASE_URL with CREATE DATABASE privilege"]
+async fn a_rehearsal_is_marked_free_of_billing_and_stays_a_rehearsal(pool: PgPool) {
+    let first = auth::state(pool.clone(), config());
+    let app_one = Router::new().merge(auth::routes()).merge(crate::shows::routes()).merge(crate::sharing::routes()).merge(routes()).with_state(first.clone());
+    let (_, ann) = user(&app_one, "ann").await;
+    let (_, bob) = user(&app_one, "bob").await;
+    let show = show_with_viewer(&app_one, &ann, "bob", &bob).await;
+
+    // Asking for nothing in particular starts the real show.
+    let (status, live) = call(&app_one, "POST", &format!("/shows/{show}/session"), &ann, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{live}");
+    assert_eq!(live["capabilities"]["mode"], "live");
+    let live_id = live["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(call(&app_one, "DELETE", &format!("/sessions/{live_id}"), &ann, None).await.0, StatusCode::NO_CONTENT);
+
+    let (status, info) = call(&app_one, "POST", &format!("/shows/{show}/session"), &ann, Some(json!({"mode": "rehearsal"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{info}");
+    assert_eq!(info["capabilities"]["mode"], "rehearsal");
+    let session: Uuid = info["session_id"].as_str().unwrap().parse().unwrap();
+    // A show has one session at a time: no live show next to a rehearsal.
+    assert_eq!(call(&app_one, "POST", &format!("/shows/{show}/session"), &ann, None).await.0, StatusCode::CONFLICT);
+
+    // The mode is written down, and a restarted backend brings the session back as a rehearsal.
+    let stored: String = sqlx::query_scalar("SELECT mode FROM hosted_session WHERE session_id = $1").bind(session).fetch_one(&pool).await.unwrap();
+    assert_eq!(stored, "rehearsal");
+    let second = auth::state(pool.clone(), config());
+    let app_two = Router::new().merge(auth::routes()).merge(crate::shows::routes()).merge(crate::sharing::routes()).merge(routes()).with_state(second.clone());
+    resume_orphans(&second).await.unwrap();
+    let (_, back) = call(&app_two, "GET", &format!("/sessions/{session}"), &ann, None).await;
+    assert_eq!(back["capabilities"]["mode"], "rehearsal", "{back}");
+}

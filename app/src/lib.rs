@@ -9,7 +9,7 @@ mod sync_store;
 use std::sync::{Arc, Mutex};
 use tauri::{State, Manager};
 use tauri_plugin_opener;
-use protocol::show::{MemberRole, ScenarioLine, ScenarioLineComment, Show, ShowDetails, ShowRole};
+use protocol::show::{MemberRole, Note, ScenarioLine, ScenarioLineComment, Show, ShowDetails, ShowRole};
 use protocol::sync::{EntityKind, OpKind, Place};
 use serde_json::json;
 use uuid::Uuid;
@@ -130,6 +130,39 @@ fn edit_scenario_line_comment(state: State<'_, db::DbState>, comment_id: &str, r
     Ok(())
 }
 
+/// The signed-in account's own notes on a show.
+#[tauri::command]
+fn get_notes(state: State<'_, db::DbState>, show_id: &str) -> Result<Vec<Note>, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let account = store::current_account(&conn)?;
+    store::list_notes(&conn, show_id, account.as_deref())
+}
+
+#[tauri::command]
+fn add_note(state: State<'_, db::DbState>, line_id: &str, comment: &str) -> Result<Note, String> {
+    let mut conn = state.0.lock().map_err(|e| e.to_string())?;
+    let show_id = store::show_for(&mut conn, EntityKind::Line, line_id)?;
+    let id = Uuid::new_v4();
+    apply_local(&mut conn, &show_id, new_op(EntityKind::Note, id, OpKind::Set, json!({ "line_id": line_id, "comment": comment })))?;
+    Ok(Note { id: id.to_string(), line_id: line_id.to_string(), comment: comment.to_string() })
+}
+
+#[tauri::command]
+fn edit_note(state: State<'_, db::DbState>, note_id: &str, comment: &str) -> Result<(), String> {
+    let mut conn = state.0.lock().map_err(|e| e.to_string())?;
+    let show_id = store::show_for(&mut conn, EntityKind::Note, note_id)?;
+    apply_local(&mut conn, &show_id, new_op(EntityKind::Note, parse_id(note_id)?, OpKind::Set, json!({ "comment": comment })))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_note(state: State<'_, db::DbState>, note_id: &str) -> Result<(), String> {
+    let mut conn = state.0.lock().map_err(|e| e.to_string())?;
+    let show_id = store::show_for(&mut conn, EntityKind::Note, note_id)?;
+    apply_local(&mut conn, &show_id, new_op(EntityKind::Note, parse_id(note_id)?, OpKind::Delete, json!({})))?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -154,6 +187,10 @@ pub fn run() {
             delete_scenario_line,
             add_scenario_line_comment,
             edit_scenario_line_comment,
+            get_notes,
+            add_note,
+            edit_note,
+            delete_note,
             session::commands::start_session,
             session::commands::list_sessions,
             session::commands::session_status,
@@ -163,6 +200,7 @@ pub fn run() {
             session::commands::remove_device,
             session::commands::revoke_caller,
             session::commands::open_caller_window,
+            session::commands::open_session_window,
             session::commands::caller_host_token,
             session::commands::session_qr,
             session::commands::session_settings,

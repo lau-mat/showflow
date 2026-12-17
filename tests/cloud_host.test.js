@@ -38,6 +38,10 @@ test("a cloud session starts asking for accounts, with the settings remembered f
     assert.deepEqual(requests.at(-1).body, { settings: mine });
     assert.equal(info.url, `https://show.example/session/client.html?cloud=${session.session_id}`);
     assert.ok(requests.every(r => r.key.startsWith("GET") || r.authorized), "everything is signed in");
+
+    // A rehearsal is asked for explicitly; the cloud then marks the session as one.
+    await api.startSession("show-1", "rehearsal");
+    assert.deepEqual(requests.at(-1).body, { settings: mine, mode: "rehearsal" });
 });
 
 test("status joins the session and its host view; the cloud has no QR and cannot be discovered", async () => {
@@ -107,4 +111,15 @@ test("the host panel hears about changes from the push stream, and reconnects wh
     assert.deepEqual(heard, ["s1"]);
     stop();
     assert.equal(opened, 1, "it does not reconnect once stopped");
+});
+
+test("the show view and the caller view are separate pages of one cloud session", async () => {
+    const opened = [];
+    const { api } = host({}, { open: url => opened.push(url) });
+    await api.openSessionWindow("abc");
+    await api.openCallerWindow("abc");
+    assert.deepEqual(opened, [
+        "https://show.example/session/client.html?cloud=abc",
+        "https://show.example/session/session.html?cloud=abc"
+    ]);
 });

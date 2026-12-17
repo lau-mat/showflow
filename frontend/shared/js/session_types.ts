@@ -52,18 +52,35 @@ export interface SessionState {
     current_cue: number | null;
     show_started_at: number | null;
     cue_started_at: number | null;
+    /** Every move of the show to a cue, in order (absent from hosts that predate rehearsals). */
+    run_log?: CueMark[];
     joined_users: SessionClient[];
 }
+
+/** The show moved to `cue` (1-based) at `at` (epoch seconds). */
+export interface CueMark {
+    cue: number;
+    at: number;
+}
+
+/** The real show or a rehearsal; fixed when the session starts (mirrors SessionMode). */
+export type SessionMode = "live" | "rehearsal";
 
 export type HostKind = "desktop" | "cloud";
 
 /** Mirrors SessionFeature. A feature this version does not know arrives as "unknown". */
-export type SessionFeature = "discovery" | "account_access" | "offline_operation" | "ai" | "unknown";
+export type SessionFeature = "discovery" | "account_access" | "offline_operation" | "ai" | "resync" | "unknown";
 
 /** What the host of a session can do (mirrors SessionCapabilities). Not the same as the device's `Feature`. */
 export interface SessionCapabilities {
     host: HostKind;
     features: SessionFeature[];
+    /** Absent from hosts that predate rehearsals: those only run live shows. */
+    mode?: SessionMode;
+}
+
+export function isRehearsal(capabilities: SessionCapabilities | null | undefined): boolean {
+    return capabilities?.mode === "rehearsal";
 }
 
 /** False when the host lacks the feature, and while the host is not known yet. */
@@ -85,6 +102,8 @@ export interface Welcome {
 
 /** Messages the server sends, keyed by their `command` tag (ServerMessage). */
 export interface ServerMessages {
+    pong: object;
+    session_ended: object;
     welcome: Welcome;
     policy: { policy: AccessPolicy; view_policy: AccessPolicy };
     /** Whether this device is in; the show follows `granted` by itself. */
@@ -117,4 +136,6 @@ export interface ClientMessages {
     next_cue: { from_cue: number | null };
     previous_cue: { from_cue: number | null };
     jump_to_cue: { cue_number: number };
+    catch_up: { from_cue: number | null; cue_number: number; elapsed: number };
+    ping: undefined;
 }

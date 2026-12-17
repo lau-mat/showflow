@@ -1,11 +1,16 @@
-import { PROTOCOL_VERSION, type ClientMessages, type ServerMessages } from "./session_types";
+import { hasSessionFeature, PROTOCOL_VERSION, type ClientMessages, type ServerMessages } from "./session_types";
 
 type Handler<K extends keyof ServerMessages> = (message: ServerMessages[K] & { command: K }) => void;
 
 /** Every command a server may send; a page ignores the ones it has no use for. */
 const SERVER_COMMANDS = new Set<string>([
-    "welcome", "policy", "view_status", "caller_status", "callers", "join_session", "get_show_data", "get_session_data", "cue_change", "error"
+    "welcome", "policy", "view_status", "caller_status", "callers", "join_session", "get_show_data", "get_session_data", "cue_change", "error", "pong", "session_ended"
 ]);
+
+/** How often the line is checked, and how long an answer may take before it counts as lost. */
+const PING_EVERY_MS = 2500;
+const ANSWER_WITHIN_MS = 6000;
+const RETRY_MS = 1500;
 
 export interface SessionAddress {
     host: string;
@@ -55,7 +60,26 @@ export function cloudAddress(sessionId: string, location: Partial<Pick<Location,
 export async function probeSession(address: SessionAddress, request: typeof fetch = (input, init) => fetch(input, init)): Promise<void> {
     if (!address.url) return;
     const response = await request(address.url.replace(/^ws/, "http"), { cache: "no-store" });
-    if (response.status === 404) throw new Error("This session has ended.");
+    if (response.status === 404) throw new SessionGone();
+}
+
+/** There is nothing to reconnect to. */
+export class SessionGone extends Error {
+    constructor() {
+        super("This session has ended.");
+        this.name = "SessionGone";
+    }
+}
+
+export interface ConnectionHandlers {
+    /** Where the session is now; rejects while it cannot be reached, with `SessionGone` if it is over. */
+    probe: () => Promise<SessionAddress>;
+    /** The connection dropped. Trying again starts by itself. */
+    lost: () => void;
+    /** Back: the host's `welcome` follows right after. */
+    restored: () => void;
+    /** The session is over. Nothing more arrives. */
+    ended: () => void;
 }
 
 /**
@@ -84,37 +108,122 @@ export async function resolveSessionAddress(
     return { host: remoteHost ?? location.hostname, wsPort: info.ws_port };
 }
 
-/** Typed websocket wrapper shared by the caller view and the crew client. */
+/**
+ * Typed websocket wrapper shared by the caller view and the crew client. It outlives its
+ * connection: after a drop it connects again, and the handlers registered with `on` stay.
+ */
 export class SessionSocket {
-    readonly socket: WebSocket;
+    socket!: WebSocket;
     private readonly routes: { [K in keyof ServerMessages]?: Handler<K> } = {};
-    private closeListener: (() => void) | null = null;
+    private handlers: ConnectionHandlers | null = null;
+    private sessionId: string | null = null;
+    private down = false;
+    private over = false;
+    private pingedAt: number | null = null;
+    private heartbeat: ReturnType<typeof setInterval> | null = null;
+    private connecting: ReturnType<typeof setTimeout> | null = null;
 
     constructor(address: SessionAddress) {
-        this.socket = new WebSocket(address.url ?? `ws://${address.host}:${address.wsPort}`);
-
-        this.socket.onmessage = event => {
-            const data = JSON.parse(event.data) as { command: keyof ServerMessages };
-            const handler = this.routes[data.command] as ((message: unknown) => void) | undefined;
-            if (handler) handler(data);
-            else if (!SERVER_COMMANDS.has(data.command)) throw new Error(`Received unknown command: ${data.command}`);
-        };
-        this.socket.onclose = () => this.closeListener?.();
+        this.connect(address);
     }
 
     static async open(): Promise<SessionSocket> {
         return new SessionSocket(await resolveSessionAddress());
     }
 
+    private connect(address: SessionAddress): void {
+        const socket = new WebSocket(address.url ?? `ws://${address.host}:${address.wsPort}`);
+        this.socket = socket;
+        socket.onmessage = event => { if (socket === this.socket) this.receive(JSON.parse(event.data)); };
+        socket.onclose = () => { if (socket === this.socket) this.drop(); };
+    }
+
+    private receive(data: { command: keyof ServerMessages }): void {
+        if (this.over) return;
+        this.pingedAt = null;
+        if (data.command === "session_ended") return this.end();
+        if (data.command === "welcome") {
+            const welcome = data as unknown as ServerMessages["welcome"];
+            // A new session on the same address: the one this page is showing is over.
+            if (this.sessionId && welcome.session_id !== this.sessionId) return this.end();
+            this.sessionId = welcome.session_id;
+            this.stopTimers();
+            if (hasSessionFeature(welcome.capabilities, "resync")) {
+                this.heartbeat = setInterval(() => this.beat(), PING_EVERY_MS);
+            }
+            if (this.down) {
+                this.down = false;
+                this.handlers?.restored();
+            }
+        }
+        const handler = this.routes[data.command] as ((message: unknown) => void) | undefined;
+        if (handler) handler(data);
+        else if (!SERVER_COMMANDS.has(data.command)) throw new Error(`Received unknown command: ${data.command}`);
+    }
+
+    /** A network that silently went away never closes the socket: ask, and expect an answer. */
+    beat(now: number = Date.now()): void {
+        if (this.pingedAt == null) {
+            this.pingedAt = now;
+            this.emit("ping");
+        } else if (now - this.pingedAt >= ANSWER_WITHIN_MS) {
+            this.drop();
+        }
+    }
+
+    private stopTimers(): void {
+        if (this.heartbeat != null) clearInterval(this.heartbeat);
+        if (this.connecting != null) clearTimeout(this.connecting);
+        this.heartbeat = this.connecting = null;
+        this.pingedAt = null;
+    }
+
+    private close(): void {
+        this.stopTimers();
+        this.socket.onmessage = this.socket.onclose = null;
+        this.socket.close?.();
+    }
+
+    private drop(): void {
+        if (this.over) return;
+        this.close();
+        const first = !this.down;
+        this.down = true;
+        if (!this.handlers) return;
+        if (first) this.handlers.lost();
+        setTimeout(() => { void this.retry(); }, RETRY_MS);
+    }
+
+    private async retry(): Promise<void> {
+        if (this.over || !this.handlers) return;
+        try {
+            this.connect(await this.handlers.probe());
+            // A connection that never says anything is no connection.
+            this.connecting = setTimeout(() => this.drop(), ANSWER_WITHIN_MS);
+        } catch (error) {
+            if (error instanceof SessionGone) this.end();
+            else setTimeout(() => { void this.retry(); }, RETRY_MS * 2);
+        }
+    }
+
+    private end(): void {
+        if (this.over) return;
+        this.over = true;
+        this.close();
+        this.handlers?.ended();
+    }
+
     on<K extends keyof ServerMessages>(command: K, handler: Handler<K>): void {
         (this.routes as Record<string, unknown>)[command] = handler;
     }
 
-    onClose(listener: () => void): void {
-        this.closeListener = listener;
+    watch(handlers: ConnectionHandlers): void {
+        this.handlers = handlers;
     }
 
+    /** Dropped silently while there is no connection. */
     emit<K extends keyof ClientMessages>(command: K, data?: ClientMessages[K]): void {
+        if (this.down || this.over || (this.socket.readyState ?? 1) !== 1) return;
         this.socket.send(JSON.stringify({ ...data, command }));
     }
 }

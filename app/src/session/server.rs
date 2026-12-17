@@ -65,7 +65,7 @@ impl RunningSession {
         range: PortRange,
         on_change: OnChange,
     ) -> Result<Arc<Self>, String> {
-        let (http, websocket) = bind_two(range).await?;
+        let (http, websocket) = bind_two(range, &logic.snapshot().show_id).await?;
         let port = |listener: &TcpListener| listener.local_addr().map(|a| a.port()).map_err(|e| e.to_string());
         let origin: OriginPolicy = Arc::new(origin_allowed);
         let host = HostedSession::new(logic, Arc::new(LocalShows(db)), origin, on_change);

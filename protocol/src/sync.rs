@@ -23,6 +23,8 @@ pub enum EntityKind {
     Role,
     Line,
     Comment,
+    /// A member's private note on a line: only its author ever receives it.
+    Note,
 }
 
 impl EntityKind {
@@ -32,6 +34,7 @@ impl EntityKind {
             Self::Role => "role",
             Self::Line => "line",
             Self::Comment => "comment",
+            Self::Note => "note",
         }
     }
 
@@ -41,6 +44,7 @@ impl EntityKind {
             "role" => Some(Self::Role),
             "line" => Some(Self::Line),
             "comment" => Some(Self::Comment),
+            "note" => Some(Self::Note),
             _ => None,
         }
     }
@@ -52,6 +56,7 @@ impl EntityKind {
             Self::Role => &["name"],
             Self::Line => &["name", "note", "duration", "absolute_time", "position"],
             Self::Comment => &["line_id", "role_id", "comment"],
+            Self::Note => &["line_id", "comment"],
         }
     }
 
@@ -62,6 +67,7 @@ impl EntityKind {
             Self::Role => &["name"],
             Self::Line => &["name", "note", "duration"],
             Self::Comment => &["line_id", "comment"],
+            Self::Note => &["line_id", "comment"],
         }
     }
 }
@@ -184,6 +190,8 @@ impl Op {
                 (EntityKind::Comment, "line_id") => uuid(value, "line_id", false)?,
                 (EntityKind::Comment, "role_id") => uuid(value, "role_id", true)?,
                 (EntityKind::Comment, "comment") => text(value, "comment", MAX_TEXT_CHARS, false)?,
+                (EntityKind::Note, "line_id") => uuid(value, "line_id", false)?,
+                (EntityKind::Note, "comment") => text(value, "comment", MAX_TEXT_CHARS, false)?,
                 _ => return Err(SyncError::UnknownField { entity: self.entity, field: field.clone() }),
             }
         }
@@ -231,7 +239,7 @@ mod tests {
         }));
         assert_eq!(line.validate(), Ok(()));
         assert_eq!(line.validate_create(), Ok(()));
-        for entity in [EntityKind::Show, EntityKind::Role, EntityKind::Line, EntityKind::Comment] {
+        for entity in [EntityKind::Show, EntityKind::Role, EntityKind::Line, EntityKind::Comment, EntityKind::Note] {
             let unknown = op(entity, OpKind::Set, json!({ "bogus": 1 }));
             assert!(matches!(unknown.validate(), Err(SyncError::UnknownField { .. })));
         }

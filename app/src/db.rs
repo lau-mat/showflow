@@ -238,6 +238,19 @@ fn get_migrations() -> Migrations<'static> {
             ALTER TABLE session_settings ADD COLUMN view_policy TEXT;
             ALTER TABLE session_settings ADD COLUMN view_code TEXT;
             ALTER TABLE caller_lists ADD COLUMN members TEXT NOT NULL DEFAULT '[]';"
+        ),
+        M::up(
+            "-- Private notes: the signed-in account's own notes on a line (author NULL: made before
+            -- any account existed, adopted by the first one that signs in).
+            CREATE TABLE show_notes (
+                note_id TEXT PRIMARY KEY,
+                show_id TEXT NOT NULL,
+                author TEXT,
+                line_id TEXT NOT NULL,
+                comment TEXT NOT NULL,
+                deleted_at INTEGER
+            );
+            CREATE INDEX show_notes_show ON show_notes (show_id, author);"
         )
     ])
 }

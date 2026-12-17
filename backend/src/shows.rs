@@ -10,7 +10,7 @@ use axum::{
     Json, Router,
 };
 use protocol::position;
-use protocol::show::{MemberRole, ScenarioLine, ScenarioLineComment, Show, ShowDetails, ShowRole};
+use protocol::show::{MemberRole, Note, ScenarioLine, ScenarioLineComment, Show, ShowDetails, ShowRole};
 use protocol::sync::{Change, EntityKind, Op, OpKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,6 +33,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/shows/:id", get(snapshot))
         .route("/shows/:id/ops", post(push_ops))
         .route("/shows/:id/changes", get(pull_changes))
+        .route("/shows/:id/notes", get(list_notes))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -66,6 +67,11 @@ fn table(entity: EntityKind) -> Table {
             pk: "comment_id",
             columns: &[("line_id", "line_id"), ("role_id", "role_id"), ("comment", "comment")],
         },
+        EntityKind::Note => Table {
+            name: "show_notes",
+            pk: "note_id",
+            columns: &[("line_id", "line_id"), ("comment", "comment")],
+        },
     }
 }
 
@@ -82,12 +88,12 @@ fn bind_for(entity: EntityKind, field: &str, value: &Value) -> Result<Bind, ApiE
     let bad = || ApiError::BadRequest(format!("Invalid value for {field}"));
     let uuid = |v: &Value| v.as_str().and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(bad);
     Ok(match (entity, field) {
-        (_, "name") | (EntityKind::Line, "note" | "position") | (EntityKind::Comment, "comment") => {
+        (_, "name") | (EntityKind::Line, "note" | "position") | (EntityKind::Comment | EntityKind::Note, "comment") => {
             Bind::Text(value.as_str().ok_or_else(bad)?.to_owned())
         }
         (EntityKind::Show, "time") | (EntityKind::Line, "duration") => Bind::Int(value.as_i64().ok_or_else(bad)?),
         (EntityKind::Line, "absolute_time") => Bind::OptInt(if value.is_null() { None } else { Some(value.as_i64().ok_or_else(bad)?) }),
-        (EntityKind::Comment, "line_id") => Bind::Uuid(uuid(value)?),
+        (EntityKind::Comment | EntityKind::Note, "line_id") => Bind::Uuid(uuid(value)?),
         (EntityKind::Comment, "role_id") => Bind::OptUuid(if value.is_null() { None } else { Some(uuid(value)?) }),
         _ => return Err(bad()),
     })
@@ -254,6 +260,34 @@ async fn snapshot(
     Ok(Json(load_snapshot(&state.pool, show_id, user_id).await?))
 }
 
+/// The signed-in member's own notes on this show (anyone's, never).
+async fn list_notes(
+    State(state): State<AppState>,
+    AuthenticatedUser(user_id): AuthenticatedUser,
+    Path(show_id): Path<Uuid>,
+) -> Result<Json<Vec<Note>>, ApiError> {
+    let mut conn = state.pool.acquire().await?;
+    require_member(&mut conn, show_id, user_id).await?;
+    let notes = sqlx::query(
+        "SELECT n.note_id, n.line_id, n.comment FROM show_notes n
+         JOIN show_lines l ON l.line_id = n.line_id
+         WHERE n.show_id = $1 AND n.author_id = $2 AND n.deleted_at IS NULL AND l.deleted_at IS NULL
+         ORDER BY n.note_id",
+    )
+    .bind(show_id)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|row| Note {
+        id: row.get::<Uuid, _>("note_id").to_string(),
+        line_id: row.get::<Uuid, _>("line_id").to_string(),
+        comment: row.get("comment"),
+    })
+    .collect();
+    Ok(Json(notes))
+}
+
 #[derive(Deserialize)]
 struct PullQuery {
     #[serde(default)]
@@ -285,11 +319,13 @@ async fn pull_changes(
         .ok_or(ApiError::NotFound)?;
     let rows = sqlx::query(
         "SELECT rev, op_id, entity, entity_id, kind, fields::text AS fields, author_id FROM show_changes
-         WHERE show_id = $1 AND rev > $2 ORDER BY rev LIMIT $3",
+         WHERE show_id = $1 AND rev > $2 AND (entity <> 'note' OR author_id = $4) ORDER BY rev LIMIT $3",
     )
     .bind(show_id)
     .bind(query.since.max(0))
     .bind(MAX_CHANGES_PER_PULL + 1)
+    // Notes are private: someone else's never leave the server, whatever the cursor says.
+    .bind(user_id)
     .fetch_all(&mut *conn)
     .await?;
     let more = rows.len() as i64 > MAX_CHANGES_PER_PULL;
@@ -390,6 +426,7 @@ async fn apply_ops(
         if entity_show(&mut *tx, EntityKind::Role, show_id).await?.is_some()
             || entity_show(&mut *tx, EntityKind::Line, show_id).await?.is_some()
             || entity_show(&mut *tx, EntityKind::Comment, show_id).await?.is_some()
+            || entity_show(&mut *tx, EntityKind::Note, show_id).await?.is_some()
         {
             return Err(ApiError::Conflict("That id is already in use"));
         }
@@ -497,6 +534,10 @@ async fn entity_show(conn: &mut PgConnection, entity: EntityKind, id: Uuid) -> R
         .await
 }
 
+async fn note_author(conn: &mut PgConnection, id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT author_id FROM show_notes WHERE note_id = $1").bind(id).fetch_optional(conn).await
+}
+
 /// Turns a `place` into a concrete position between its neighbours (tombstones count so keys
 /// stay distinct).
 async fn resolve_place(conn: &mut PgConnection, show_id: Uuid, after: Option<Uuid>) -> Result<String, String> {
@@ -567,6 +608,17 @@ async fn apply_one(
         return Err("A show op must target the show itself".into());
     }
 
+    if op.entity == EntityKind::Note {
+        // Someone else's note is, as far as you can tell, an id that is taken.
+        if existing.is_some() && note_author(&mut *conn, op.id).await.map_err(db)? != Some(user_id) {
+            return Err("That id is already in use".into());
+        }
+        if let Some(line) = op.fields.get("line_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()) {
+            if entity_show(&mut *conn, EntityKind::Line, line).await.map_err(db)? != Some(show_id) {
+                return Err("The line does not belong to this show".into());
+            }
+        }
+    }
     if op.entity == EntityKind::Comment {
         if let Some(line) = op.fields.get("line_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok()) {
             if entity_show(&mut *conn, EntityKind::Line, line).await.map_err(db)? != Some(show_id) {
@@ -611,6 +663,7 @@ async fn apply_one(
 async fn write(conn: &mut PgConnection, show_id: Uuid, user_id: Uuid, op: &Op, exists: bool) -> Result<(), String> {
     let t = table(op.entity);
     let is_line = op.entity == EntityKind::Line;
+    let is_note = op.entity == EntityKind::Note;
 
     if op.kind == OpKind::Delete {
         let mut sql = format!("UPDATE {} SET deleted_at = COALESCE(deleted_at, now())", t.name);
@@ -654,13 +707,16 @@ async fn write(conn: &mut PgConnection, show_id: Uuid, user_id: Uuid, op: &Op, e
         if is_line {
             columns.push("updated_by".to_owned());
         }
+        if is_note {
+            columns.push("author_id".to_owned());
+        }
         let mut builder = QueryBuilder::new(format!("INSERT INTO {} ({}) VALUES (", t.name, columns.join(", ")));
         builder.push_bind(op.id).push(", ").push_bind(show_id);
         for (_, bind) in present {
             builder.push(", ");
             push_bind(&mut builder, bind);
         }
-        if is_line {
+        if is_line || is_note {
             builder.push(", ").push_bind(user_id);
         }
         builder.push(")");

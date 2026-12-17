@@ -1077,3 +1077,10 @@ td.create-show-cell {
 .found-session .btn { flex: none; }
 .found-session .btn:disabled { opacity: 0.45; cursor: default; }
 .join-manual { align-self: flex-start; }
+
+/* A private note: same bubble as a comment, dashed so it reads as "only mine". */
+.comment-bubble.private-note { border-style: dashed; }
+
+/* The two ways into a running session, side by side; they stack when there is no room. */
+.panel-open { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.panel-open .btn { flex: 1 1 10rem; }

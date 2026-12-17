@@ -1,10 +1,24 @@
+import { invoke } from "@tauri-apps/api/core";
 import { dynamicGenerator, dynamicPrompt, generateDynamic, type ElementDefinition } from "/shared/js/dynamic_generator";
 import { formatScenarioLineTime, resolveScenarioLineStartTimestamp } from "/shared/js/scenario_time";
-import type { SessionClient, SessionState } from "/shared/js/session_types";
-import { AccessFlow, gateStatus, hideGate, openSessionSocket, pageNotice, showGate, showNotice } from "./claim";
+import { isRehearsal, type SessionCapabilities, type SessionClient, type SessionState } from "/shared/js/session_types";
+import { cueRuns, formatDelta, withMark } from "/shared/js/run_log";
+import { AccessFlow, gateStatus, hideGate, openSessionSocket, pageNotice, showGate, showNotice, stayConnected } from "./claim";
+import { hasSessionFeature } from "/shared/js/session_types";
+import { SoloRun } from "./offline";
 import { compareLines, type ScenarioLine, type ShowDetails } from "/shared/js/show_types";
+import { installCueKeys, installNoteKey } from "./keys";
+import { NoteBook, type QuickNote } from "./quick_notes";
+import { startTimers } from "./timers";
 
 const ws = await openSessionSocket();
+/** Set in the host computer's own windows. */
+const hostContext = window.__SHOWFLOW_SESSION__;
+
+/** The secret only this computer's session windows can read. */
+function hostClaim(): Promise<{ method: "host"; token: string }> {
+    return invoke<string>("caller_host_token", { sessionId: hostContext?.sessionId }).then(token => ({ method: "host" as const, token }));
+}
 
 let loginSend = false;
 
@@ -15,6 +29,8 @@ interface ClientSession {
     name: string | null;
     showContent: ShowDetails | null;
     sessionData: SessionState | null;
+    /** What the host offers, including whether this is a rehearsal. Known from `welcome`. */
+    capabilities: SessionCapabilities | null;
     personalNotes: Record<string, string>;
 }
 
@@ -25,6 +41,7 @@ export const session: ClientSession = {
     name: null,
     showContent: null,
     sessionData: null,
+    capabilities: null,
     personalNotes: {}
 };
 
@@ -33,8 +50,30 @@ function showContent(): ShowDetails {
     return session.showContent;
 }
 
+/** True while the connection is gone: this device then walks the show by itself. */
+let offline = false;
+let ended = false;
+const solo = new SoloRun();
+/** Set after a drop: a restarted host may have forgotten who joined. */
+let checkJoined = false;
+/** The line being looked at, when it is not simply the live one. */
+let peek: string | null = null;
+
+/** Looks at any line (to read ahead or take a note) without moving anything. */
+export function lookAt(lineId: string | null): void {
+    const lines = sortedLines();
+    peek = lineId === lines[currentIndex(lines)]?.id ? null : lineId;
+    refreshCueViews();
+    if (peek) document.getElementById("chPeekWrap")?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+}
+
+export function lookingAt(): string | null { return peek; }
+
 function refreshCueViews(): void {
     const lines = sortedLines();
+    // Once the show gets there, it is simply the live cue.
+    if (peek === lines[currentIndex(lines)]?.id) peek = null;
+    renderPeek(lines);
     renderCueList(lines);
     renderCurrentCue(lines);
     renderNextCue(lines);
@@ -44,7 +83,11 @@ function refreshCueViews(): void {
 ws.on("get_show_data", data => {
     session.showContent = data.data;
 
-    if (session.roleId != null) return;
+    if (session.roleId != null) {
+        // After a reconnect the script may have changed.
+        if (session.sessionData) refreshCueViews();
+        return;
+    }
     if (session.sessionData) selectRole();
 });
 
@@ -52,6 +95,11 @@ ws.on("get_session_data", data => {
     session.sessionData = data.session;
 
     if (session.roleId != null) {
+        if (checkJoined && session.clientId && session.userName && !data.session.joined_users.some(user => user.client_id === session.clientId)) {
+            loginSend = true;
+            ws.emit("join_session", { user_name: session.userName, role_id: session.roleId });
+        }
+        checkJoined = false;
         refreshCueViews();
         return;
     }
@@ -81,21 +129,101 @@ function askToJoin(): void {
     void viewFlow.request("");
 }
 
-/** Becoming caller moves this device to the caller view; the stored token brings it in. */
+// ── Quick private notes ───────────────────────────────────────────────────────
+/** This person's own notes on the show: from their account, and from this device. */
+const notebook = new NoteBook(() => session.capabilities?.host, () => refreshCueViews());
+
+export function privateNotesOn(lineId: string): QuickNote[] {
+    return notebook.on(lineId);
+}
+
+async function loadMyNotes(): Promise<void> {
+    if (session.showContent) await notebook.load(session.showContent.show.id);
+}
+
+/** A private note on a line; without one, on the cue the show is on. */
+export async function addQuickNote(lineId?: string): Promise<void> {
+    if (!session.showContent || ended) return;
+    const lines = sortedLines();
+    const index = lineId ? lines.findIndex(line => line.id === lineId) : currentIndex(lines);
+    await notebook.take(session.showContent.show.id, lines[index], index + 1);
+}
+
+installNoteKey(() => { if (session.roleId != null) void addQuickNote(); });
+
+/** True while this device is a show caller: it then has the control rail and the cue keys. */
+let isCaller = false;
+/** Set by the join dialog's button: calling without a crew role has no place in this view. */
+let callerFromDialog = false;
+
+export function callerActive(): boolean { return isCaller; }
+
+function applyCaller(): void {
+    const rail = document.getElementById("chControls");
+    // Offline everybody steps for themselves.
+    if (rail) rail.hidden = !(isCaller || offline);
+    const release = document.querySelector<HTMLElement>(".ch-ctl-release");
+    if (release) release.hidden = offline;
+    const become = document.querySelector<HTMLElement>(".ch-become-caller");
+    if (become) become.hidden = isCaller || offline;
+}
+
+/** Saying which cue we saw lets the server ignore a press another caller already made. */
+function step(kind: "next_cue" | "previous_cue"): void {
+    if (offline) {
+        const at = session.sessionData;
+        if (at && solo.step(at, kind === "next_cue" ? 1 : -1, sortedLines().length, Date.now() / 1000)) refreshCueViews();
+        return;
+    }
+    ws.emit(kind, { from_cue: session.sessionData?.current_cue ?? null });
+}
+
+/** Callers step the show from here; one that picked no crew role goes to the full caller view. */
 export const callerFlow = new AccessFlow({
     kind: "call",
     send: claim => ws.emit("claim_caller", { claim }),
-    onGranted: () => window.location.assign(`session.html${window.location.search}`),
-    onLost: reason => { if (reason) showNotice(reason); },
+    onGranted: () => {
+        if (session.roleId == null && callerFromDialog) {
+            window.location.assign(`session.html${window.location.search}`);
+            return;
+        }
+        isCaller = true;
+        applyCaller();
+        const walked = solo.take(Date.now() / 1000);
+        if (walked && hasSessionFeature(session.capabilities, "resync")) ws.emit("catch_up", walked);
+    },
+    onLost: reason => {
+        isCaller = false;
+        applyCaller();
+        if (reason) showNotice(reason);
+    },
     notify: text => showNotice(text)
 });
 
+installCueKeys(() => (isCaller || offline) && !ended && session.roleId != null, action => step(action === "next" ? "next_cue" : "previous_cue"));
+
 ws.on("welcome", message => {
+    session.capabilities = message.capabilities;
     viewFlow.welcome(message);
     callerFlow.welcome(message);
+    /** A reconnect: the show is still on screen. */
+    const back = session.showContent !== null;
+    if (hostContext?.isHost) {
+        if (isCaller) void hostClaim().then(claim => callerFlow.claim(claim));
+        // This computer is the host: it needs no code to watch, and calls only when asked to.
+        if (!message.view_policy.open) void hostClaim().then(claim => viewFlow.claim(claim));
+        return;
+    }
+    // A device that called before is a caller again without asking.
+    callerFlow.resume();
     const notice = pageNotice.take();
     if (message.view_policy.open) {
         if (notice) showNotice(notice);
+        return;
+    }
+    if (back) {
+        // A host that no longer knows this device gets a fresh page.
+        if (!viewFlow.resume()) window.location.reload();
         return;
     }
     showGate(askToJoin);
@@ -104,6 +232,28 @@ ws.on("welcome", message => {
     // put out and should first read why.
     if (!viewFlow.resume() && !notice) askToJoin();
 });
+stayConnected(ws, {
+    lost: () => {
+        offline = true;
+        solo.begin(session.sessionData);
+        applyCaller();
+    },
+    restored: () => {
+        offline = false;
+        checkJoined = true;
+        solo.end(session.sessionData, isCaller);
+        applyCaller();
+    },
+    ended: () => {
+        ended = true;
+        offline = false;
+        isCaller = false;
+        applyCaller();
+        stopClocks();
+    },
+    showName: () => session.showContent?.show.name
+});
+
 ws.on("policy", rules => {
     viewFlow.adopt(rules);
     callerFlow.adopt(rules);
@@ -114,7 +264,11 @@ ws.on("caller_status", status => callerFlow.handle(status));
 function becomeCallerButton(classes: string[], name: () => string): ElementDefinition {
     return {
         type: "button", classes, text: "Become show caller", attributes: { type: "button" },
-        events: { click: () => { void callerFlow.request(name()); } }
+        events: { click: () => {
+            callerFromDialog = classes.includes("become-caller");
+            if (hostContext?.isHost) void hostClaim().then(claim => callerFlow.claim(claim));
+            else void callerFlow.request(name());
+        } }
     };
 }
 
@@ -128,9 +282,14 @@ ws.on("join_session", ({ command: _command, ...user }) => {
     session.clientId = user.client_id;
 });
 
-ws.on("cue_change", ({ current_cue }) => {
+ws.on("cue_change", ({ current_cue, show_started_at, cue_started_at }) => {
     if (!session.sessionData) return;
     session.sessionData.current_cue = current_cue;
+    session.sessionData.show_started_at = show_started_at;
+    session.sessionData.cue_started_at = cue_started_at;
+    if (cue_started_at != null) {
+        session.sessionData.run_log = withMark(session.sessionData.run_log ?? [], { cue: current_cue, at: cue_started_at });
+    }
     refreshCueViews();
 });
 
@@ -182,6 +341,7 @@ async function selectRole(): Promise<void> {
 // ── Intervals ────────────────────────────────────────────────────────────────
 let clockInterval: ReturnType<typeof setInterval> | null = null;
 let countdownInterval: ReturnType<typeof setInterval> | null = null;
+let stopTimers: (() => void) | null = null;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function sortedLines(): ScenarioLine[] {
@@ -235,6 +395,13 @@ function noteNodes(lineId: string, small = false): ElementDefinition[] {
             { type: "p", classes: "ch-note-body", text: personal }
         ]
     });
+    for (const note of privateNotesOn(lineId)) nodes.push({
+        type: "div", classes: ["ch-note", "ch-note-private", ...smClass],
+        children: [
+            { type: "span", classes: "ch-note-label", text: "PRIVATE" },
+            { type: "p", classes: "ch-note-body", text: note.comment }
+        ]
+    });
     return nodes;
 }
 
@@ -253,17 +420,54 @@ function renderCueList(lines: ScenarioLine[]): void {
     if (!el) return;
     el.replaceChildren();
     const cur = currentIndex(lines);
+    // In a rehearsal each finished cue says how it went against the plan.
+    const runs = isRehearsal(session.capabilities)
+        ? cueRuns(session.sessionData?.run_log ?? [], lines.map(line => line.duration))
+        : new Map();
     lines.forEach((line, i) => {
+        const run = runs.get(i + 1);
         dynamicGenerator({
             type: "div",
-            classes: stateClasses("ch-cue-item", i, cur),
+            classes: [...stateClasses("ch-cue-item", i, cur), ...(line.id === peek ? ["ch-cue-peek"] : [])],
+            attributes: { role: "button", title: "Look at this cue" },
+            events: { click: () => lookAt(line.id) },
             children: [
                 { type: "span", classes: "ch-cue-num", text: String(i + 1).padStart(2, "0") },
                 { type: "span", classes: "ch-cue-name", text: line.name },
+                ...(run ? [{
+                    type: "span", classes: ["ch-cue-delta", run.delta > 0 ? "is-over" : "is-under"], text: formatDelta(run.delta),
+                    attributes: { title: `Planned ${line.duration}s, took ${Math.round(run.actual)}s` }
+                }] : []),
                 { type: "span", classes: "ch-cue-time", text: formatCueTime(lines, i) }
             ]
         }, el);
     });
+}
+
+/** Another line than the live one, shown above it: nothing moves for anyone. */
+function renderPeek(lines: ScenarioLine[]): void {
+    const el = document.getElementById("chPeekWrap");
+    if (!el) return;
+    el.replaceChildren();
+    const index = lines.findIndex(line => line.id === peek);
+    if (index < 0) return;
+    const line = lines[index];
+    dynamicGenerator({
+        type: "div", classes: "ch-peek-card",
+        children: [
+            { type: "div", classes: "ch-cur-header", children: [
+                { type: "span", classes: "ch-peek-badge", text: `${index < currentIndex(lines) ? "EARLIER" : "AHEAD"} · CUE ${index + 1}` },
+                { type: "h2", classes: "ch-peek-title", text: line.name },
+                { type: "span", classes: "ch-cur-time", text: formatCueTime(lines, index) }
+            ] },
+            ...(line.note ? [{ type: "p", classes: "ch-cur-desc", text: line.note }] : []),
+            ...noteNodes(line.id),
+            { type: "div", classes: "ch-peek-actions", children: [
+                { type: "button", classes: "chip", text: "+ Note on this cue", attributes: { type: "button" }, events: { click: () => { void addQuickNote(line.id); } } },
+                { type: "button", classes: "chip", text: "Back to live", attributes: { type: "button" }, events: { click: () => lookAt(null) } }
+            ] }
+        ]
+    }, el);
 }
 
 function renderCurrentCue(lines: ScenarioLine[]): void {
@@ -312,7 +516,9 @@ function renderCueStrip(lines: ScenarioLine[]): void {
     lines.forEach((line, i) => {
         dynamicGenerator({
             type: "div",
-            classes: stateClasses("ch-strip-item", i, cur),
+            classes: [...stateClasses("ch-strip-item", i, cur), ...(line.id === peek ? ["ch-cue-peek"] : [])],
+            attributes: { role: "button", title: "Look at this cue" },
+            events: { click: () => lookAt(line.id) },
             children: [
                 { type: "span", classes: "ch-strip-num", text: String(i + 1).padStart(2, "0") },
                 { type: "span", classes: "ch-strip-name", text: line.name }
@@ -360,9 +566,15 @@ function renderNextCue(lines: ScenarioLine[]): void {
 }
 
 // ── Layout builder ────────────────────────────────────────────────────────────
-function buildStructure(): void {
+function stopClocks(): void {
     if (clockInterval) { clearInterval(clockInterval); clockInterval = null; }
     if (countdownInterval) { clearInterval(countdownInterval); countdownInterval = null; }
+    stopTimers?.();
+    stopTimers = null;
+}
+
+function buildStructure(): void {
+    stopClocks();
 
     const existing = document.getElementById("chApp");
     const app = existing ?? dynamicGenerator({ type: "div", id: "chApp", classes: "ch-layout" }, document.body);
@@ -372,9 +584,12 @@ function buildStructure(): void {
         { type: "header", classes: "ch-header", varId: "hdr" },
         { type: "div", classes: "ch-show-meta", target: "@hdr", varId: "meta" },
         { type: "span", classes: "ch-show-name", text: showContent().show.name, target: "@meta" },
-        { type: "span", classes: "ch-live-badge", text: "LIVE", target: "@meta" },
+        isRehearsal(session.capabilities)
+            ? { type: "span", classes: ["ch-live-badge", "rehearsal-badge"], text: "REHEARSAL", attributes: { title: "A rehearsal: free, and it runs out of time" }, target: "@meta" }
+            : { type: "span", classes: "ch-live-badge", text: "LIVE", target: "@meta" },
         { type: "span", classes: "ch-cue-counter", id: "chCueCounter", text: "— / —", target: "@meta" },
         { ...becomeCallerButton(["chip", "ch-become-caller"], () => session.userName ?? ""), target: "@hdr" },
+        { type: "button", classes: ["chip", "ch-add-note"], text: "+ Note", attributes: { type: "button", title: "Private note on this cue (N)" }, events: { click: () => { void addQuickNote(); } }, target: "@hdr" },
         { type: "span", classes: "ch-clock", id: "chClock", target: "@hdr" },
 
         { type: "main", classes: "ch-body", varId: "body" },
@@ -383,13 +598,26 @@ function buildStructure(): void {
         { type: "div", classes: "ch-cue-list", id: "chCueList", target: "@sidebar" },
 
         { type: "div", classes: "ch-content", target: "@body", varId: "content" },
+        { type: "div", classes: "ch-timers", varId: "timers", target: "@content" },
+        { type: "div", classes: "timer", attributes: { "data-label": "Current Time", "data-source": "system-clock", "data-format": "HH-MM-SS" }, target: "@timers" },
+        { type: "div", classes: "timer", attributes: { "data-label": "Show duration", "data-source": "show-duration", "data-format": "MM-SS" }, target: "@timers" },
+        { type: "div", classes: "timer", attributes: { "data-label": "Current Item", "data-source": "current-item", "data-format": "MM-SS" }, target: "@timers" },
+        { type: "div", id: "chPeekWrap", target: "@content" },
         { type: "div", id: "chCurrentWrap", target: "@content" },
         { type: "div", id: "chNextWrap", target: "@content" },
 
+        { type: "div", classes: "ch-controls", id: "chControls", target: "@body", varId: "controls" },
+        { type: "button", classes: ["ch-ctl", "ch-ctl-next"], text: "NEXT ▶", attributes: { type: "button", title: "Next cue (→ or space)" }, events: { click: () => step("next_cue") }, target: "@controls" },
+        { type: "button", classes: ["ch-ctl", "ch-ctl-prev"], text: "◀ PREV", attributes: { type: "button", title: "Previous cue (←)" }, events: { click: () => step("previous_cue") }, target: "@controls" },
+        { type: "button", classes: ["ch-ctl", "ch-ctl-release"], text: "Stop calling", attributes: { type: "button" }, events: { click: () => ws.emit("release_caller") }, target: "@controls" },
+
         { type: "div", classes: "ch-cue-strip", id: "chCueStrip" },
     ], app);
+    applyCaller();
 
     refreshCueViews();
+    void loadMyNotes();
+    stopTimers = startTimers(app, () => ({ showData: session.showContent, sessionData: session.sessionData }));
 
     const clockEl = document.getElementById("chClock");
     const tickClock = () => { if (clockEl) clockEl.textContent = new Date().toLocaleTimeString("en-GB"); };

@@ -41,8 +41,9 @@ impl MemberRole {
         match self {
             Self::Owner => true,
             Self::Editor => !(entity == EntityKind::Show && deleting),
-            Self::Commenter => entity == EntityKind::Comment,
-            Self::Viewer => false,
+            Self::Commenter => matches!(entity, EntityKind::Comment | EntityKind::Note),
+            // Everyone keeps their own notes, whatever they may change in the show itself.
+            Self::Viewer => entity == EntityKind::Note,
         }
     }
 
@@ -78,6 +79,16 @@ pub struct ScenarioLineComment {
     pub id: String,
     pub line_id: String,
     pub role_id: Option<String>,
+    pub comment: String,
+}
+
+/// A private note on a line. Never part of `ShowDetails`: the shared show (which session hosts
+/// send to every device) cannot carry what only its author may read. Fetched on its own,
+/// always for the signed-in user.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Note {
+    pub id: String,
+    pub line_id: String,
     pub comment: String,
 }
 
@@ -118,6 +129,9 @@ mod tests {
         assert!(!MemberRole::Commenter.may_edit(Line, false) && !MemberRole::Commenter.may_edit(Role, false));
         for entity in [Show, Role, Line, Comment] {
             assert!(!MemberRole::Viewer.may_edit(entity, false));
+        }
+        for role in [MemberRole::Owner, MemberRole::Editor, MemberRole::Commenter, MemberRole::Viewer] {
+            assert!(role.may_edit(Note, false) && role.may_edit(Note, true), "everyone keeps notes");
         }
         assert!(MemberRole::Owner.may_manage() && !MemberRole::Editor.may_manage());
         assert_eq!(MemberRole::parse("commenter"), Some(MemberRole::Commenter));

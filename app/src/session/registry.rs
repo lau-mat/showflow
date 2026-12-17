@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use protocol::discovery::AnnouncedSession;
-use protocol::session::{AccessSettings, PROTOCOL_VERSION};
+use protocol::session::{AccessSettings, SessionCapabilities, SessionMode, PROTOCOL_VERSION};
 use showlogic::SessionLogic;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -68,6 +68,7 @@ impl Sessions {
         show_id: &str,
         show_name: String,
         settings: AccessSettings,
+        mode: SessionMode,
         db: Db,
         range: PortRange,
         on_change: OnChange,
@@ -83,6 +84,7 @@ impl Sessions {
             settings,
         )
         .map_err(|e| e.to_string())?;
+        logic.set_capabilities(SessionCapabilities::desktop().with_mode(mode));
         logic.set_verifier(Arc::new(AccountVerifier { db: db.clone() }));
         let session = RunningSession::start(logic, show_name, db, range, on_change).await?;
         running.insert(session.session_id.clone(), session.clone());

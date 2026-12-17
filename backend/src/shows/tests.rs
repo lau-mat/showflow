@@ -398,3 +398,54 @@ fn bind_types_follow_the_columns() {
     assert!(bind_for(EntityKind::Comment, "line_id", &json!("nope")).is_err());
     assert!(bind_for(EntityKind::Show, "bogus", &json!(1)).is_err());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires a disposable PostgreSQL DATABASE_URL with CREATE DATABASE privilege"]
+async fn notes_are_private_to_their_author(pool: PgPool) {
+    let app = app(pool.clone());
+    let (_, owner) = user(&app, "owner").await;
+    let (viewer_id, viewer) = user(&app, "viewer").await;
+    let show = new_show(&app, &owner, "Gala").await;
+    add_member(&pool, show, viewer_id, "viewer").await;
+    let line = Uuid::new_v4();
+    push(&app, &owner, show, vec![line_after(line, "Intro", None)]).await;
+    let status = |body: &Value| body["results"][0]["status"].as_str().unwrap().to_owned();
+
+    // Even a viewer, who may change nothing in the show, keeps notes.
+    let (mine, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+    let (_, body) = push(&app, &viewer, show, vec![set("note", mine, json!({"line_id": line, "comment": "cue at the chorus"}))]).await;
+    assert_eq!(status(&body), "applied", "{body}");
+    let (_, body) = push(&app, &owner, show, vec![set("note", theirs, json!({"line_id": line, "comment": "owner only"}))]).await;
+    assert_eq!(status(&body), "applied", "{body}");
+
+    // Each reads only their own notes, through the notes list and through pulled changes.
+    let notes = |token: &str| {
+        let app = app.clone();
+        let token = token.to_owned();
+        async move { call(&app, "GET", &format!("/shows/{show}/notes"), Some(&token), None).await.1 }
+    };
+    assert_eq!(notes(&viewer).await, json!([{"id": mine, "line_id": line, "comment": "cue at the chorus"}]));
+    assert_eq!(notes(&owner).await, json!([{"id": theirs, "line_id": line, "comment": "owner only"}]));
+    for (token, own) in [(&viewer, mine), (&owner, theirs)] {
+        let (_, pulled) = call(&app, "GET", &format!("/shows/{show}/changes?since=0"), Some(token), None).await;
+        let notes: Vec<_> = pulled["changes"].as_array().unwrap().iter().filter(|c| c["entity"] == "note").collect();
+        assert_eq!(notes.len(), 1, "{pulled}");
+        assert_eq!(notes[0]["id"], json!(own));
+    }
+    // The shared snapshot (what a session host would send) carries no notes at all.
+    assert!(!snapshot(&app, &owner, show).await.to_string().contains("owner only"));
+
+    // Nobody can edit, delete or take over someone else's note.
+    let (_, body) = push(&app, &owner, show, vec![set("note", mine, json!({"comment": "rewritten"}))]).await;
+    assert_eq!(status(&body), "rejected");
+    let (_, body) = push(&app, &owner, show, vec![delete("note", mine)]).await;
+    assert_eq!(status(&body), "rejected");
+    assert_eq!(notes(&viewer).await[0]["comment"], "cue at the chorus");
+
+    // A note attaches only to a line of this show, and its author can delete it.
+    let (_, body) = push(&app, &viewer, show, vec![set("note", Uuid::new_v4(), json!({"line_id": Uuid::new_v4(), "comment": "x"}))]).await;
+    assert_eq!(status(&body), "rejected");
+    let (_, body) = push(&app, &viewer, show, vec![delete("note", mine)]).await;
+    assert_eq!(status(&body), "applied");
+    assert_eq!(notes(&viewer).await, json!([]));
+}

@@ -26,7 +26,11 @@ export function createIpcDataApi(bus: ChangeBus): DataApi {
         // The local store finds the show from the line/comment itself, so `showId` is not sent.
         deleteLine: (_showId, lineId) => written(invoke("delete_scenario_line", { lineId })),
         addComment: (_showId, lineId, roleId, comment) => written(invoke("add_scenario_line_comment", { lineId, roleId, comment })),
-        editComment: (_showId, commentId, roleId, comment) => written(invoke("edit_scenario_line_comment", { commentId, roleId, comment }))
+        editComment: (_showId, commentId, roleId, comment) => written(invoke("edit_scenario_line_comment", { commentId, roleId, comment })),
+        getNotes: showId => invoke("get_notes", { showId }),
+        addNote: (_showId, lineId, comment) => written(invoke("add_note", { lineId, comment })),
+        editNote: (_showId, noteId, comment) => written(invoke("edit_note", { noteId, comment })),
+        deleteNote: (_showId, noteId) => written(invoke("delete_note", { noteId }))
     };
 }
 
@@ -52,7 +56,7 @@ export function createIpcCallerApi(): CallerStoreApi {
 export function createIpcHostApi(): HostApi {
     return {
         kind: "desktop",
-        startSession: showId => invoke("start_session", { showId }),
+        startSession: (showId, mode) => invoke("start_session", { showId, mode }),
         listSessions: () => invoke("list_sessions"),
         status: sessionId => invoke("session_status", { sessionId }),
         stopSession: sessionId => invoke("stop_session", { sessionId }),
@@ -60,6 +64,7 @@ export function createIpcHostApi(): HostApi {
         answerRequest: (sessionId, clientId, kind, approve) => invoke("answer_access_request", { sessionId, clientId, kind, approve }),
         removeDevice: (sessionId, clientId) => invoke("remove_device", { sessionId, clientId }),
         revokeCaller: (sessionId, grantId) => invoke("revoke_caller", { sessionId, grantId }),
+        openSessionWindow: sessionId => invoke("open_session_window", { sessionId }),
         openCallerWindow: sessionId => invoke("open_caller_window", { sessionId }),
         qr: sessionId => invoke("session_qr", { sessionId }),
         settings: showId => invoke("session_settings", { showId }),

@@ -34,6 +34,13 @@ export interface ScenarioLineComment {
     comment: string;
 }
 
+/** A private note on a line: only its author ever receives it, and it is never part of `ShowDetails`. */
+export interface Note {
+    id: string;
+    line_id: string;
+    comment: string;
+}
+
 export interface ShowDetails {
     show: Show;
     roles: ShowRole[];

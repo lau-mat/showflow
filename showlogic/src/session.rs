@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use protocol::session::{
-    AccessKind, AccessMethod, AccessPolicy, AccessSettings, AccessState, CallerInfo, Claim, ClientMessage,
+    AccessKind, AccessMethod, AccessPolicy, AccessSettings, AccessState, CallerInfo, Claim, ClientMessage, CueMark,
     JoinedUser, ServerMessage, SessionCapabilities, SessionFeature, SessionSnapshot, PROTOCOL_VERSION,
+    REHEARSAL_MAX_SECONDS,
 };
 use uuid::Uuid;
 
@@ -152,6 +153,10 @@ pub struct SessionLogic {
     current_cue: Option<i64>,
     show_started_at: Option<f64>,
     cue_started_at: Option<f64>,
+    /// Every move of the show to a cue, in order.
+    run_log: Vec<CueMark>,
+    /// How long after the show started a rehearsal may still be run.
+    rehearsal_limit: f64,
     connections: HashMap<ConnectionId, Connection>,
     /// Connection order, so lists come out the same every time.
     order: Vec<ConnectionId>,
@@ -196,6 +201,8 @@ impl SessionLogic {
             current_cue: None,
             show_started_at: None,
             cue_started_at: None,
+            run_log: Vec::new(),
+            rehearsal_limit: REHEARSAL_MAX_SECONDS,
             connections: HashMap::new(),
             order: Vec::new(),
             joined: Vec::new(),
@@ -205,8 +212,29 @@ impl SessionLogic {
     }
 
     /// What this host offers (default: a desktop app's baseline). Set before anyone connects.
-    pub fn set_capabilities(&mut self, capabilities: SessionCapabilities) {
+    pub fn set_capabilities(&mut self, mut capabilities: SessionCapabilities) {
+        // The mode is fixed once the show has started: a rehearsal never becomes the show.
+        if self.show_started_at.is_some() {
+            capabilities.mode = self.capabilities.mode;
+        }
         self.capabilities = capabilities;
+    }
+
+    /// How long a rehearsal may run after the show started (default `REHEARSAL_MAX_SECONDS`).
+    pub fn set_rehearsal_limit(&mut self, seconds: f64) {
+        self.rehearsal_limit = seconds;
+    }
+
+    /// A rehearsal that has run its time: the show no longer moves, so it cannot stand in for a
+    /// live session. (Live sessions have no such limit.)
+    fn rehearsal_over(&self, now: f64) -> bool {
+        self.capabilities.is_rehearsal() && self.show_started_at.is_some_and(|start| now - start > self.rehearsal_limit)
+    }
+
+    fn rehearsal_over_message(&self, id: &str) -> Vec<Effect> {
+        vec![Effect::Send(id.to_owned(), ServerMessage::Error {
+            message: "This rehearsal has run out of time; start a new session to keep going".into(),
+        })]
     }
 
     pub fn capabilities(&self) -> &SessionCapabilities {
@@ -224,6 +252,11 @@ impl SessionLogic {
         self.current_cue = current_cue;
         self.show_started_at = show_started_at;
         self.cue_started_at = cue_started_at;
+        // What happened before the restart is gone; the cue the show is on is not.
+        self.run_log = match (current_cue, cue_started_at) {
+            (Some(cue), Some(at)) => vec![CueMark { cue, at }],
+            _ => Vec::new(),
+        };
     }
 
     pub fn set_verifier(&mut self, verifier: Arc<dyn PassVerifier>) {
@@ -367,8 +400,23 @@ impl SessionLogic {
             ClientMessage::JoinSession { .. } | ClientMessage::GetShowData | ClientMessage::GetSessionData => Vec::new(),
             ClientMessage::NextCue { from_cue } => self.step(id, from_cue, now, true),
             ClientMessage::PreviousCue { from_cue } => self.step(id, from_cue, now, false),
+            ClientMessage::CatchUp { from_cue, cue_number, elapsed } => match self.caller_name(id) {
+                None => self.refuse_control(id),
+                Some(_) if self.rehearsal_over(now) => self.rehearsal_over_message(id),
+                Some(by) if cue_number >= 1 && from_cue == self.current_cue && elapsed.is_finite() => {
+                    // Not before what the host saw happen last.
+                    let since = self.cue_started_at.map_or(86_400.0, |at| now - at);
+                    let at = now - elapsed.clamp(0.0, since.max(0.0));
+                    vec![self.change_cue(cue_number, true, by, at), Effect::HostChanged]
+                }
+                // The show moved without this device: it follows the show.
+                Some(_) => Vec::new(),
+            },
+            // The transport answers these; the show has nothing to do with them.
+            ClientMessage::Ping => Vec::new(),
             ClientMessage::JumpToCue { cue_number } => match self.caller_name(id) {
                 None => self.refuse_control(id),
+                Some(_) if self.rehearsal_over(now) => self.rehearsal_over_message(id),
                 Some(by) if cue_number >= 1 => vec![self.change_cue(cue_number, false, by, now), Effect::HostChanged],
                 Some(_) => Vec::new(),
             },
@@ -403,6 +451,7 @@ impl SessionLogic {
             current_cue: self.current_cue,
             show_started_at: self.show_started_at,
             cue_started_at: self.cue_started_at,
+            run_log: self.run_log.clone(),
             joined_users: self
                 .joined
                 .iter()
@@ -490,7 +539,8 @@ impl SessionLogic {
                 }
             }
             Claim::Host { token } => {
-                if kind != AccessKind::Call || !code::constant_time_eq(self.host_token.as_bytes(), token.as_bytes()) {
+                // The host computer's own windows may watch or call, whatever the policies say.
+                if !code::constant_time_eq(self.host_token.as_bytes(), token.as_bytes()) {
                     return denied(kind, id, "Not the host");
                 }
                 self.grant(id, kind, AccessMethod::Host, "Host", None)
@@ -630,6 +680,9 @@ impl SessionLogic {
     /// Next or previous, ignored when the show already moved from what the caller saw.
     fn step(&mut self, id: &str, from_cue: Option<i64>, now: f64, forward: bool) -> Vec<Effect> {
         let Some(by) = self.caller_name(id) else { return self.refuse_control(id) };
+        if self.rehearsal_over(now) {
+            return self.rehearsal_over_message(id);
+        }
         if from_cue != self.current_cue {
             // Someone else got there first: just bring this caller up to date.
             return match self.current_cue {
@@ -658,6 +711,7 @@ impl SessionLogic {
     fn change_cue(&mut self, cue: i64, start_show: bool, by: String, now: f64) -> Effect {
         self.current_cue = Some(cue);
         self.cue_started_at = Some(now);
+        self.run_log.push(CueMark { cue, at: now });
         if start_show && self.show_started_at.is_none() {
             self.show_started_at = Some(now);
         }

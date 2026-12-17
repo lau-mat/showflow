@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use protocol::session::{AccessKind, AccessPolicy, AccessSettings, PROTOCOL_VERSION};
+use protocol::session::{AccessKind, AccessPolicy, AccessSettings, SessionMode, PROTOCOL_VERSION};
 use protocol::sync::{EntityKind, OpKind};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,7 +50,7 @@ async fn start(sessions: &Sessions, db: &Db, show: &str, policy: AccessPolicy, c
 }
 
 async fn start_with(sessions: &Sessions, db: &Db, show: &str, settings: AccessSettings) -> Arc<RunningSession> {
-    sessions.start(show, "Gala".into(), settings, db.clone(), RANGE, quiet()).await.unwrap()
+    sessions.start(show, "Gala".into(), settings, SessionMode::Live, db.clone(), RANGE, quiet()).await.unwrap()
 }
 
 fn open() -> AccessPolicy {
@@ -308,7 +308,7 @@ async fn requests_reach_the_host_and_the_change_hook_fires() {
     let changes = Arc::new(Mutex::new(Vec::<String>::new()));
     let log = changes.clone();
     let session = sessions
-        .start(&shows[0], "Gala".into(), calling(AccessPolicy { request: true, ..Default::default() }, None), db.clone(), RANGE,
+        .start(&shows[0], "Gala".into(), calling(AccessPolicy { request: true, ..Default::default() }, None), SessionMode::Live, db.clone(), RANGE,
             Arc::new(move |id: &str| log.lock().unwrap().push(id.to_owned())))
         .await
         .unwrap();
@@ -332,7 +332,7 @@ async fn one_machine_runs_several_sessions_that_share_nothing() {
     let ports = [gala.http_port, gala.ws_port, rehearsal.http_port, rehearsal.ws_port];
     assert!(ports.iter().all(|p| (RANGE.from..=RANGE.to).contains(p)), "{ports:?}");
     assert_eq!(ports.iter().collect::<std::collections::HashSet<_>>().len(), 4, "{ports:?}");
-    assert!(sessions.start(&shows[0], "Gala".into(), calling(open(), None), db.clone(), RANGE, quiet()).await
+    assert!(sessions.start(&shows[0], "Gala".into(), calling(open(), None), SessionMode::Live, db.clone(), RANGE, quiet()).await
         .err().unwrap().contains("already has a running session"));
     assert_eq!(sessions.list().await.len(), 2);
 
@@ -492,4 +492,34 @@ async fn serve_demo_sessions() {
     a.stop();
     b.stop();
     c.stop();
+}
+
+#[tokio::test]
+async fn a_rehearsal_tells_every_device_it_is_one() {
+    let (db, shows) = database(&["Gala", "Show"]);
+    let sessions = Sessions::default();
+    let rehearsal = sessions
+        .start(&shows[0], "Gala".into(), calling(open(), None), SessionMode::Rehearsal, db.clone(), RANGE, quiet())
+        .await
+        .unwrap();
+    let live = start(&sessions, &db, &shows[1], open(), None).await;
+    let rehearsing = Client::connect(rehearsal.ws_port).await;
+    let showing = Client::connect(live.ws_port).await;
+    assert_eq!(rehearsing.welcome["capabilities"]["mode"], "rehearsal");
+    assert_eq!(showing.welcome["capabilities"]["mode"], "live");
+    rehearsal.stop();
+    live.stop();
+}
+
+#[tokio::test]
+async fn devices_can_check_the_line_and_are_told_when_the_session_ends() {
+    let (db, shows) = database(&["Gala"]);
+    let sessions = Sessions::default();
+    let session = start(&sessions, &db, &shows[0], open(), None).await;
+    let mut device = Client::connect(session.ws_port).await;
+    device.send(json!({ "command": "ping" })).await;
+    device.expect("pong").await;
+    sessions.stop(&session.session_id).await.unwrap();
+    device.expect("session_ended").await;
+    assert!(device.closed().await);
 }

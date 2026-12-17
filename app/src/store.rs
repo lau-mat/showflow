@@ -4,7 +4,7 @@
 //! edit can never be lost or half-queued.
 
 use protocol::position;
-use protocol::show::{MemberRole, ScenarioLine, ScenarioLineComment, Show, ShowDetails, ShowRole};
+use protocol::show::{MemberRole, Note, ScenarioLine, ScenarioLineComment, Show, ShowDetails, ShowRole};
 use protocol::sync::{EntityKind, Fields, Op, OpKind};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
@@ -53,6 +53,12 @@ fn table(entity: EntityKind) -> Table {
             show_column: None,
             columns: &[("line_id", "line_id"), ("role_id", "role_id"), ("comment", "comment")],
         },
+        EntityKind::Note => Table {
+            name: "show_notes",
+            pk: "note_id",
+            show_column: Some("show_id"),
+            columns: &[("line_id", "line_id"), ("comment", "comment")],
+        },
     }
 }
 
@@ -92,6 +98,7 @@ fn show_of(tx: &Transaction, entity: EntityKind, id: &str) -> Result<Option<Stri
             "SELECT l.show_id FROM show_scenario_line_comment c
              JOIN show_scenario_line l ON l.scenario_line_id = c.line_id WHERE c.id = ?1"
         }
+        EntityKind::Note => "SELECT show_id FROM show_notes WHERE note_id = ?1",
     };
     tx.query_row(sql, [id], |row| row.get(0)).optional().map_err(err)
 }
@@ -186,6 +193,10 @@ pub(crate) fn write(
             columns.push(show_column.to_string());
             values.push(SqlValue::Text(show_id.to_string()));
         }
+        if entity == EntityKind::Note {
+            columns.push("author".to_string());
+            values.push(account.map_or(SqlValue::Null, |a| SqlValue::Text(a.to_string())));
+        }
         for (column, value) in present {
             columns.push(column.to_string());
             values.push(value);
@@ -247,7 +258,16 @@ pub fn apply_local(conn: &mut Connection, show_id: &str, mut op: Op) -> Result<O
     if !role_in(&tx, show_id)?.may_edit(op.entity, op.kind == OpKind::Delete) {
         return Err("You may not change this show".into());
     }
-    if op.entity == EntityKind::Comment {
+    if op.entity == EntityKind::Note && existing_show.is_some() {
+        // Notes belong to whoever made them; on this device that is the signed-in account.
+        let author: Option<String> = tx
+            .query_row("SELECT author FROM show_notes WHERE note_id = ?1", [&id], |row| row.get(0))
+            .map_err(err)?;
+        if author != account {
+            return Err("That id is already in use".into());
+        }
+    }
+    if matches!(op.entity, EntityKind::Comment | EntityKind::Note) {
         if let Some(line_id) = op.fields.get("line_id").and_then(Value::as_str) {
             if line_show(&tx, line_id)?.as_deref() != Some(show_id) {
                 return Err("The line does not belong to this show".into());
@@ -388,6 +408,22 @@ pub fn fetch_show_details(conn: &Connection, show_id: &str) -> Result<ShowDetail
     Ok(ShowDetails { show: show.0, roles, lines, comments, rev: show.1 })
 }
 
+/// The signed-in account's own notes on a show (never anyone else's, and never part of
+/// `ShowDetails`, which session hosts send to every device).
+pub fn list_notes(conn: &Connection, show_id: &str, account: Option<&str>) -> Result<Vec<Note>, String> {
+    conn.prepare(
+        "SELECT n.note_id, n.line_id, n.comment FROM show_notes n
+         JOIN show_scenario_line l ON l.scenario_line_id = n.line_id
+         WHERE n.show_id = ?1 AND n.author IS ?2 AND n.deleted_at IS NULL AND l.deleted_at IS NULL
+         ORDER BY n.rowid",
+    )
+    .map_err(err)?
+    .query_map(params![show_id, account], |row| Ok(Note { id: row.get(0)?, line_id: row.get(1)?, comment: row.get(2)? }))
+    .map_err(err)?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,5 +556,30 @@ mod tests {
         apply_local(&mut conn, &show, new_op(EntityKind::Show, id, OpKind::Delete, json!({}))).unwrap();
         assert!(list_shows(&conn, None).unwrap().is_empty());
         assert!(fetch_show_details(&conn, &show).is_err());
+    }
+
+    #[test]
+    fn notes_belong_to_the_signed_in_account_and_stay_out_of_the_shared_show() {
+        let mut conn = conn();
+        let show = create_show(&mut conn);
+        let line = add_line(&mut conn, &show, "Intro", None);
+        conn.execute("INSERT INTO auth_state (id, device_id, user_id) VALUES (1, 'dev', 'alice')", []).unwrap();
+        // A viewer may not touch the script, but keeps notes.
+        conn.execute("INSERT INTO sync_shows (show_id, server_rev, role) VALUES (?1, 0, 'viewer')", [&show]).unwrap();
+        let note = Uuid::new_v4();
+        apply_local(&mut conn, &show, new_op(EntityKind::Note, note, OpKind::Set, json!({"line_id": line, "comment": "mine"}))).unwrap();
+        assert!(apply_local(&mut conn, &show, new_op(EntityKind::Line, line, OpKind::Set, json!({"name": "x"}))).is_err());
+
+        assert_eq!(list_notes(&conn, &show, Some("alice")).unwrap(), vec![Note { id: note.to_string(), line_id: line.to_string(), comment: "mine".into() }]);
+        assert!(list_notes(&conn, &show, Some("bob")).unwrap().is_empty(), "another account sees nothing");
+        assert!(!serde_json::to_string(&fetch_show_details(&conn, &show).unwrap()).unwrap().contains("mine"));
+
+        // Another account on this device cannot change it.
+        conn.execute("UPDATE auth_state SET user_id = 'bob'", []).unwrap();
+        assert!(apply_local(&mut conn, &show, new_op(EntityKind::Note, note, OpKind::Set, json!({"comment": "hijack"}))).is_err());
+        assert!(apply_local(&mut conn, &show, new_op(EntityKind::Note, note, OpKind::Delete, json!({}))).is_err());
+        conn.execute("UPDATE auth_state SET user_id = 'alice'", []).unwrap();
+        apply_local(&mut conn, &show, new_op(EntityKind::Note, note, OpKind::Delete, json!({}))).unwrap();
+        assert!(list_notes(&conn, &show, Some("alice")).unwrap().is_empty());
     }
 }

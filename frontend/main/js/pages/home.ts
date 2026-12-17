@@ -1,6 +1,7 @@
 import { dynamicPrompt, generateDynamic } from "/shared/js/dynamic_generator";
 import "/shared/js/compound_components";
 import { hasFeature } from "/shared/js/platform";
+import type { SessionMode } from "/shared/js/session_types";
 import type { Show } from "/shared/js/show_types";
 import { getApi } from "../api";
 import type { HostApi } from "../api/types";
@@ -62,7 +63,7 @@ async function chooseHost(show: Show): Promise<HostApi | null> {
 }
 
 /** Starts a session for the show, or opens the panel of the one already running. */
-async function startOrManageSession(show: Show): Promise<void> {
+async function startOrManageSession(show: Show, mode?: SessionMode): Promise<void> {
     if (starting.has(show.id)) return;
     starting.add(show.id);
     try {
@@ -70,7 +71,7 @@ async function startOrManageSession(show: Show): Promise<void> {
         let running = runningSessions.get(show.id) ?? null;
         if (!running) {
             const host = await chooseHost(show);
-            const id = host ? await startShowSession(show, host) : null;
+            const id = host ? await startShowSession(show, host, mode) : null;
             if (!host || !id) return;
             running = { id, host };
         }
@@ -96,6 +97,9 @@ function addShowItem(show: Show): void {
         ...(canHost
             ? [{ type: "svg", file: "icons/start.svg", classes: ["btn-icon", "btn-muted", "start-session", ...(runningSessions.has(show.id) ? ["session-active"] : [])], attributes: { title: "Session" }, target: "@actionCell", varId: "startSession" }]
             : []),
+        ...(canHost
+            ? [{ type: "svg", file: "icons/rehearsal.svg", classes: ["btn-icon", "btn-muted"], attributes: { title: "Start a rehearsal (free, runs out of time)" }, target: "@actionCell", varId: "startRehearsal" }]
+            : []),
         { type: "svg", file: "icons/delete.svg", classes: ["btn-icon", "btn-danger"], attributes: { title: show.role === "owner" ? "Delete this show" : "Leave this show" }, target: "@actionCell", varId: "delBtn" }
     ], "#editShowsTableBody");
 
@@ -113,6 +117,7 @@ function addShowItem(show: Show): void {
     item.editBtn.addEventListener("click", () => openEditShow(show.id));
     if (canHost) {
         item.startSession.addEventListener("click", () => { void startOrManageSession(show); });
+        item.startRehearsal.addEventListener("click", () => { void startOrManageSession(show, "rehearsal"); });
     }
 }
 

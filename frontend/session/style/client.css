@@ -1,3 +1,5 @@
+@import "/shared/style/rehearsal.css";
+@import "/shared/style/timers.css";
 @import "/shared/style/colors.css";
 @import "/shared/style/fonts.css";
 
@@ -392,6 +394,12 @@ html, body {
   border-left-color: var(--ch-blue);
 }
 
+/* Only this person sees it: dashed, in the page's existing amber. */
+.ch-note-private {
+  background-color: #121215;
+  border-left: 6px dashed var(--ch-amber);
+}
+
 .ch-note-label {
   font-size: 0.7rem;
   font-weight: 900;
@@ -403,6 +411,7 @@ html, body {
 
 .ch-note-general .ch-note-label { color: var(--ch-muted); }
 .ch-note-personal .ch-note-label { color: var(--ch-blue); }
+.ch-note-private .ch-note-label { color: var(--ch-amber); }
 
 .ch-note-body {
   font-size: 1.1rem;
@@ -502,4 +511,71 @@ html, body {
 .modal-footer .btn-primary {
   background-color: var(--btn-primary-glow);
   border-color: var(--btn-primary-border);
+}
+
+/* ── Timers ───────────────────────────────────────────────────────────────── */
+.ch-timers {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.ch-timers .timer { padding: 8px 10px; gap: 6px; }
+.ch-timers .timerValue { font-size: 1.5rem; }
+@media (max-width: 880px) {
+  .ch-timers .timer { padding: 6px 8px; }
+  .ch-timers .timerLabel { font-size: 0.55rem; letter-spacing: 0.08em; }
+  .ch-timers .timerValue { font-size: 1.1rem; }
+}
+
+/* ── Caller controls: a rail at the side of the stage view ───────────────── */
+.ch-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 7.5rem;
+  flex: none;
+}
+.ch-controls[hidden] { display: none; }
+.ch-ctl {
+  flex: 1;
+  min-height: 2.75rem;
+  padding: 0.5rem;
+  background-color: var(--ch-surface);
+  border: 1px solid var(--ch-border);
+  border-radius: 8px;
+  color: var(--ch-text);
+  font-family: inherit;
+  font-size: 0.9rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.ch-ctl-next { flex: 3; background-color: var(--ch-green); border-color: var(--ch-green); color: #000; font-size: 1.1rem; }
+.ch-ctl-release { flex: none; font-size: 0.7rem; font-weight: 500; color: var(--ch-muted); }
+.ch-ctl:active { filter: brightness(1.25); }
+@media (max-width: 880px) {
+  .ch-controls { width: 4.5rem; }
+  .ch-ctl { font-size: 0.75rem; padding: 0.25rem; }
+  .ch-ctl-next { font-size: 0.85rem; }
+}
+.ch-become-caller[hidden] { display: none; }
+
+/* Looking at another line than the live one. */
+.ch-cue-item, .ch-strip-item { cursor: pointer; }
+.ch-cue-item.ch-cue-peek, .ch-strip-item.ch-cue-peek { outline: 1px solid var(--ch-blue); outline-offset: -1px; }
+.ch-peek-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 14px 18px;
+  background-color: var(--ch-surface);
+  border: 2px dashed var(--ch-blue);
+  border-radius: 10px;
+}
+.ch-peek-badge { font-size: 0.7rem; font-weight: 700; color: var(--ch-blue); }
+.ch-peek-title { margin: 0; font-size: 1.2rem; }
+.ch-peek-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+@media (pointer: coarse) {
+  .ch-cue-item, .ch-peek-actions .chip { min-height: 44px; }
 }

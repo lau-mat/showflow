@@ -7,7 +7,7 @@ import { getApi } from "../api";
 import type { LineEdit, ShowEdit } from "../api/types";
 import { openSessionSettings } from "./session_settings";
 import { openShareBox } from "./share_show";
-import { canComment, canEditContent, sortCommentsByRole, type ScenarioLine, type ScenarioLineComment, type ShowDetails, type ShowRole } from "/shared/js/show_types";
+import { canComment, canEditContent, sortCommentsByRole, type Note, type ScenarioLine, type ScenarioLineComment, type ShowDetails, type ShowRole } from "/shared/js/show_types";
 
 type PromptData = NonNullable<Awaited<ReturnType<typeof dynamicPrompt>>>;
 
@@ -25,6 +25,9 @@ function requireShowId(): string {
     if (currentShowId === null) throw new Error("No show selected in the editor.");
     return currentShowId;
 }
+
+/** The signed-in user's own notes on the open show: private, kept apart from the shared details. */
+let currentNotes: Note[] = [];
 
 let stopWatching: (() => void) | null = null;
 
@@ -49,8 +52,13 @@ async function openEditShow(id: string): Promise<void> {
 
 async function refreshShowData(): Promise<void> {
     if (currentShowId === null) throw new Error("No show selected in the editor.");
-    const data = await getApi().data.getShowDetails(currentShowId);
+    const [data, notes] = await Promise.all([
+        getApi().data.getShowDetails(currentShowId),
+        // Notes are an extra: a failure to read them must not lock anyone out of the sheet.
+        getApi().data.getNotes(currentShowId).catch((): Note[] => [])
+    ]);
     currentShowData = data;
+    currentNotes = notes;
 
     // If the box is already open, just refresh its content dynamically
     if (currentBox && currentBox.container.style.display !== "none") {
@@ -125,7 +133,7 @@ function buildEditShowLayout(data: ShowDetails): ElementDefinition[] {
         { type: "th", text: "Cue", style: { width: "20%" }, target: "@tableHeaderRow" },
         { type: "th", text: "Note", target: "@tableHeaderRow" },
         { type: "th", text: "Comments", style: { width: "34%" }, target: "@tableHeaderRow" },
-        { type: "th", style: { width: "92px" }, target: "@tableHeaderRow" },
+        { type: "th", style: { width: "142px" }, target: "@tableHeaderRow" },
         { type: "tbody", varId: "tableBody", target: "@table" }
     ];
 
@@ -158,7 +166,7 @@ function buildEditShowLayout(data: ShowDetails): ElementDefinition[] {
         ? data.lines.flatMap((line, index) => buildLineRow(
             line, data.comments, data.roles,
             resolveScenarioLineStartTimestamp(data.show.time, data.lines, index),
-            role
+            role, currentNotes.filter(note => note.line_id === line.id)
         ))
         : [{
             type: "tr",
@@ -212,7 +220,8 @@ function buildLineRow(
     allComments: ScenarioLineComment[],
     allRoles: ShowRole[],
     startTimestamp: number | null,
-    role: ShowDetails["show"]["role"] = "owner"
+    role: ShowDetails["show"]["role"] = "owner",
+    myNotes: Note[] = []
 ): ElementDefinition[] {
     const mayEdit = canEditContent(role);
     const mayComment = canComment(role);
@@ -230,6 +239,8 @@ function buildLineRow(
         { type: "td", classes: "line-action-cell", varId: "actionCell", target: "@lineRow" },
         { type: "div", classes: "line-action-cell-wrapper", varId: "actionWrapper", target: "@actionCell" },
         ...(mayComment ? [{ type: "svg", file: "icons/add.svg", classes: ["btn-icon", "btn-outline-primary"], attributes: { title: "Add note" }, events: { click: () => addComment(line.id) }, target: "@actionWrapper" }] : []),
+        // Everyone keeps private notes, whatever they may change in the show.
+        { type: "svg", file: "icons/private.svg", classes: ["btn-icon", "btn-muted"], attributes: { title: "Add private note (only you see it)" }, events: { click: () => editNote(line.id) }, target: "@actionWrapper" },
         ...(mayEdit ? [
             { type: "svg", file: "icons/edit.svg", classes: ["btn-icon", "btn-muted"], attributes: { title: "Edit cue" }, events: { click: () => editLine(line.id) }, target: "@actionWrapper" },
             { type: "svg", file: "icons/delete.svg", classes: ["btn-icon", "btn-danger"], events: { click: () => deleteLine(line.id) }, target: "@actionWrapper" }
@@ -254,7 +265,19 @@ function buildLineRow(
         };
     });
 
-    return [...content, ...notes];
+    const privateNotes: ElementDefinition[] = myNotes.map(note => ({
+        type: "div",
+        classes: ["comment-bubble", "private-note"],
+        target: "@commentsCell",
+        children: [
+            { type: "span", classes: "comment-role-tag", text: "Only me" },
+            { type: "span", text: note.comment, classes: "comment-body-text" }
+        ],
+        style: { cursor: "pointer" },
+        events: { click: () => { void editNote(note.line_id, note.id); } }
+    }));
+
+    return [...content, ...notes, ...privateNotes];
 }
 
 async function addRole(): Promise<void> {
@@ -439,6 +462,30 @@ async function addComment(lineId: string, commentId: string | null = null): Prom
         await getApi().data.editComment(requireShowId(), commentId, roleId, comment);
     } else {
         await getApi().data.addComment(requireShowId(), lineId, roleId, comment);
+    }
+    await refreshShowData();
+}
+
+/** Adds or changes a private note; saving an existing one empty deletes it. */
+async function editNote(lineId: string, noteId: string | null = null): Promise<void> {
+    const existing = currentNotes.find(note => note.id === noteId);
+    const data = await dynamicPrompt({
+        title: existing ? "My private note" : "New private note",
+        confirmText: "Save",
+        elements: [
+            { type: "p", classes: "account-email", text: "Only you can see this note, on every device you sign in on." },
+            { type: "textarea-label", id: "noteText", label: existing ? "Note (empty to delete)" : "Note", rows: 3, value: existing?.comment ?? "" }
+        ],
+        onValidate: values => (!existing && String(values.noteText).trim().length < 1 ? { noteText: "Note can't be empty" } : null)
+    });
+    if (!data) return;
+    const text = String(data.noteText ?? "").trim();
+    const showId = requireShowId();
+    if (existing) {
+        if (text === "") await getApi().data.deleteNote(showId, existing.id);
+        else if (text !== existing.comment) await getApi().data.editNote(showId, existing.id, text);
+    } else {
+        await getApi().data.addNote(showId, lineId, text);
     }
     await refreshShowData();
 }

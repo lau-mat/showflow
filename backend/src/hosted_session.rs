@@ -24,7 +24,7 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use protocol::session::{AccessKind, AccessPolicy, AccessSettings, SessionCapabilities};
+use protocol::session::{AccessKind, AccessPolicy, AccessSettings, SessionCapabilities, SessionMode, REHEARSAL_MAX_SECONDS};
 use protocol::show::{MemberRole, ShowDetails};
 use serde::{Deserialize, Serialize};
 use sessionhost::{same_host, HostedSession, OnChange, OriginPolicy, ShowSource};
@@ -142,6 +142,7 @@ pub(crate) fn default_settings() -> AccessSettings {
 
 struct Running {
     session: Arc<HostedSession>,
+    mode: SessionMode,
     show_id: Uuid,
     show_name: String,
     started_by: Uuid,
@@ -155,6 +156,8 @@ pub(crate) struct Registry {
     running: AsyncMutex<HashMap<Uuid, Running>>,
     max_running: usize,
     idle: Duration,
+    /// Seconds a rehearsal may run after the show started; `SESSION_REHEARSAL_MAX_HOURS` overrides.
+    rehearsal_limit: f64,
     /// Connected devices per address.
     connections: Arc<Mutex<HashMap<IpAddr, usize>>>,
     max_per_ip: usize,
@@ -187,6 +190,7 @@ impl Registry {
             running: AsyncMutex::new(HashMap::new()),
             max_running: number("SESSION_MAX_RUNNING").map_or(DEFAULT_MAX_RUNNING, |n| n as usize),
             idle: number("SESSION_IDLE_HOURS").map_or(DEFAULT_IDLE, |h| Duration::from_secs(h * 3600)),
+            rehearsal_limit: number("SESSION_REHEARSAL_MAX_HOURS").map_or(REHEARSAL_MAX_SECONDS, |h| (h * 3600) as f64),
             connections: Arc::default(),
             max_per_ip: number("SESSION_MAX_CONNECTIONS_PER_IP").map_or(DEFAULT_MAX_PER_IP, |n| n as usize),
             changes: broadcast::channel(256).0,
@@ -225,7 +229,7 @@ pub(crate) struct SessionInfo {
 
 impl SessionInfo {
     fn of(id: Uuid, running: &Running) -> Self {
-        Self { session_id: id, show_id: running.show_id, show_name: running.show_name.clone(), capabilities: SessionCapabilities::cloud(), started_at: running.started_at }
+        Self { session_id: id, show_id: running.show_id, show_name: running.show_name.clone(), capabilities: SessionCapabilities::cloud().with_mode(running.mode), started_at: running.started_at }
     }
 }
 
@@ -252,8 +256,11 @@ fn origin_policy(allowed: Vec<String>) -> OriginPolicy {
 }
 
 impl Registry {
-    async fn start(&self, state: &AppState, user_id: Uuid, show_id: Uuid, settings: AccessSettings) -> Result<SessionInfo, ApiError> {
+    async fn start(&self, state: &AppState, user_id: Uuid, show_id: Uuid, settings: AccessSettings, mode: SessionMode) -> Result<SessionInfo, ApiError> {
         may_manage(&state.pool, show_id, user_id).await?;
+        if mode == SessionMode::Live {
+            ensure_live_allowed(&state.pool, user_id, show_id).await?;
+        }
         let mut running = self.running.lock().await;
         if running.values().any(|r| r.show_id == show_id) {
             return Err(ApiError::Conflict("This show already has a running session"));
@@ -265,10 +272,11 @@ impl Registry {
             return Err(ApiError::Conflict("You are running as many cloud sessions as one account may"));
         }
         let session_id = Uuid::new_v4();
-        let inserted = sqlx::query("INSERT INTO hosted_session (session_id, show_id, started_by) VALUES ($1, $2, $3)")
+        let inserted = sqlx::query("INSERT INTO hosted_session (session_id, show_id, started_by, mode) VALUES ($1, $2, $3, $4)")
             .bind(session_id)
             .bind(show_id)
             .bind(user_id)
+            .bind(mode_name(mode))
             .execute(&state.pool)
             .await;
         match inserted {
@@ -280,7 +288,7 @@ impl Registry {
                 other?;
             }
         }
-        match self.launch(state, &mut running, session_id, user_id, show_id, settings, None).await {
+        match self.launch(state, &mut running, session_id, user_id, show_id, settings, mode, None).await {
             Ok(info) => Ok(info),
             Err(error) => {
                 self.record_end(&state.pool, session_id).await;
@@ -300,6 +308,7 @@ impl Registry {
         user_id: Uuid,
         show_id: Uuid,
         settings: AccessSettings,
+        mode: SessionMode,
         saved: Option<&Saved>,
     ) -> Result<SessionInfo, ApiError> {
         let mut details = crate::shows::load_snapshot(&state.pool, show_id, user_id).await?;
@@ -311,7 +320,8 @@ impl Registry {
 
         let mut logic = SessionLogic::new(session_id.to_string(), show_id.to_string(), code::random_hex(64), settings)
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-        logic.set_capabilities(SessionCapabilities::cloud());
+        logic.set_capabilities(SessionCapabilities::cloud().with_mode(mode));
+        logic.set_rehearsal_limit(self.rehearsal_limit);
         logic.set_verifier(Arc::new(CloudVerifier { auth: state.auth.clone(), members: members.clone() }));
         if let Some(saved) = saved {
             logic.restore_cue(saved.current_cue, saved.show_started_at, saved.cue_started_at);
@@ -355,7 +365,7 @@ impl Registry {
         let session = HostedSession::new(logic, Arc::new(CachedShow(script.clone())), origin_policy((*origins).clone()), on_change);
         let _ = this.set(Arc::downgrade(&session));
         let follower = tokio::spawn(follow(state.clone(), session.clone(), show_id, user_id, script, members));
-        let entry = Running { session: session.clone(), show_id, show_name, started_by: user_id, started_at: chrono::Utc::now(), follower, last_connected: Instant::now() };
+        let entry = Running { session: session.clone(), mode, show_id, show_name, started_by: user_id, started_at: chrono::Utc::now(), follower, last_connected: Instant::now() };
         let info = SessionInfo::of(session_id, &entry);
         running.insert(session_id, entry);
         // Saved at once, so that even a session nobody touched comes back with its settings.
@@ -451,7 +461,7 @@ async fn follow(
 /// working), same access settings, the show where it was. Devices connect again and claim access
 /// again (resume tokens are not kept). One whose starter may no longer run it is ended instead.
 pub(crate) async fn resume_orphans(state: &AppState) -> Result<(), sqlx::Error> {
-    let rows = sqlx::query("SELECT session_id, show_id, started_by, state FROM hosted_session WHERE ended_at IS NULL").fetch_all(&state.pool).await?;
+    let rows = sqlx::query("SELECT session_id, show_id, started_by, state, mode FROM hosted_session WHERE ended_at IS NULL").fetch_all(&state.pool).await?;
     let mut running = state.sessions.running.lock().await;
     for row in rows {
         let (session_id, show_id): (Uuid, Uuid) = (row.get("session_id"), row.get("show_id"));
@@ -460,7 +470,8 @@ pub(crate) async fn resume_orphans(state: &AppState) -> Result<(), sqlx::Error> 
         let resumed = match started_by {
             Some(user) if may_manage(&state.pool, show_id, user).await.is_ok() => {
                 let settings = saved.as_ref().map_or_else(default_settings, |s| s.settings.clone());
-                state.sessions.launch(state, &mut running, session_id, user, show_id, settings, saved.as_ref()).await.is_ok()
+                let mode = if row.get::<String, _>("mode") == "rehearsal" { SessionMode::Rehearsal } else { SessionMode::Live };
+                state.sessions.launch(state, &mut running, session_id, user, show_id, settings, mode, saved.as_ref()).await.is_ok()
             }
             _ => false,
         };
@@ -518,6 +529,24 @@ async fn session_info(State(state): State<AppState>, AuthenticatedUser(me): Auth
 #[derive(Deserialize, Default)]
 struct StartRequest {
     settings: Option<AccessSettings>,
+    /// Live unless the starter asks for a rehearsal.
+    #[serde(default)]
+    mode: SessionMode,
+}
+
+fn mode_name(mode: SessionMode) -> &'static str {
+    match mode {
+        SessionMode::Live => "live",
+        SessionMode::Rehearsal => "rehearsal",
+    }
+}
+
+/// The one place that decides whether a *live* session may start; rehearsals never ask. Nothing
+/// is charged for yet, so every live session is allowed. When payments exist they attach here (and
+/// in the desktop app's `start_session`, which has its own copy of this question: local live
+/// sessions are not free either).
+async fn ensure_live_allowed(_pool: &PgPool, _user_id: Uuid, _show_id: Uuid) -> Result<(), ApiError> {
+    Ok(())
 }
 
 async fn start(
@@ -526,8 +555,9 @@ async fn start(
     Path(show_id): Path<Uuid>,
     request: Option<Json<StartRequest>>,
 ) -> Result<(axum::http::StatusCode, Json<SessionInfo>), ApiError> {
-    let settings = request.and_then(|Json(r)| r.settings).unwrap_or_else(default_settings);
-    let info = state.sessions.start(&state, me, show_id, settings).await?;
+    let request = request.map(|Json(r)| r).unwrap_or_default();
+    let settings = request.settings.unwrap_or_else(default_settings);
+    let info = state.sessions.start(&state, me, show_id, settings, request.mode).await?;
     Ok((axum::http::StatusCode::CREATED, Json(info)))
 }
 

@@ -45,7 +45,7 @@ export function installFakeBrowser() {
     globalThis.clearInterval = () => {};
     globalThis.__currentWindow = undefined;
     globalThis.__generateDynamic = () => ({});
-    globalThis.__dynamicGenerator = () => ({ replaceChildren() {}, remove() {} });
+    globalThis.__dynamicGenerator = () => ({ replaceChildren() {}, remove() {}, querySelectorAll: () => [] });
     return { storage, fakeElement, navigations };
 }
 

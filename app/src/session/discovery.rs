@@ -17,7 +17,7 @@ use tokio::time::{timeout_at, Instant};
 pub type Announced = Arc<Mutex<Vec<AnnouncedSession>>>;
 
 /// How long a search listens for answers.
-pub const SEARCH_TIME: Duration = Duration::from_millis(1200);
+pub const SEARCH_TIME: Duration = Duration::from_millis(700);
 
 /// Only devices on the local network get an answer. A query with a forged outside address would
 /// otherwise make this computer send its (larger) answer to a stranger.
