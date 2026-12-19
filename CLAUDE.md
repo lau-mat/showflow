@@ -67,6 +67,7 @@ npm run tauri dev          # desktop app (builds session assets, then serves mai
 npm run dev:app            # main frontend only, 127.0.0.1:1420 (proxies /api -> the docker gateway on 127.0.0.1:8080, keeping the /api prefix; API_PROXY_TARGET points it at a backend started with `cargo run`, stripping the prefix)
 npm run dev:session        # session frontend, 127.0.0.1:1421 (/client.html; controller at /session.html)
 npm run build              # build:session -> dist/session, then build:main -> dist/main
+npm run tauri android dev    # Android emulator; ios: `npm run ios` (build + install on the booted simulator). Mobile dev runs call the backend directly (vite.config.js sets VITE_CLOUD_URL from TAURI_ENV_PLATFORM: 10.0.2.2 for Android), because Tauri's mobile dev proxy drops request bodies. Installed builds need VITE_CLOUD_URL in frontend/main/.env.production. Android needs Gradle 9 (Java 25), see the BuildTask.kt note in app/gen/android
 
 cargo test -p showflow-backend                       # backend unit tests
 DATABASE_URL='postgres://USER:PASSWORD@localhost:5432/postgres' \

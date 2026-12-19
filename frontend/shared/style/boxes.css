@@ -674,3 +674,22 @@ button, select, .chip, .choice-btn, .cal-day, .seg-btn, .cal-nav {
 }
 
 .session-ended .btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+
+/* An error that would otherwise leave the page empty. */
+.failure-view {
+  position: fixed;
+  left: 0.75rem;
+  right: 0.75rem;
+  bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+  z-index: 4000;
+  max-height: 40dvh;
+  overflow: auto;
+  padding: 0.75rem 1rem;
+  background-color: var(--surface-color, #222226);
+  color: var(--text-main, #f4f4f6);
+  border: 1px solid var(--btn-danger-border, rgba(239, 68, 68, 0.35));
+  border-radius: var(--radius, 10px);
+  font-size: 0.8rem;
+  user-select: text;
+}
+.failure-view ul { margin: 0.4rem 0 0 1rem; padding: 0; }

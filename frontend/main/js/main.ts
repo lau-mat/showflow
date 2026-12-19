@@ -2,6 +2,7 @@ import { detectPlatform } from "/shared/js/platform";
 import { initApi } from "./api";
 import { initRouter } from "./page_loader";
 import { mountAccountMenu } from "./pages/account";
+import { reportFailure } from "./failure_view";
 import { pages } from "./pages/registry";
 
 async function bootstrap(): Promise<void> {
@@ -19,4 +20,6 @@ async function bootstrap(): Promise<void> {
     await initRouter({ pages, profile, isAuthorized: () => session.isAuthorized }).start();
 }
 
-bootstrap().catch(console.error);
+window.addEventListener("unhandledrejection", event => reportFailure(event.reason));
+window.addEventListener("error", event => reportFailure(event.error ?? event.message));
+bootstrap().catch(reportFailure);

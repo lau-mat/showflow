@@ -168,16 +168,16 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            // A phone app may only write in its own data folder. The desktop keeps the file it
-            // has always used.
-            #[cfg(mobile)]
-            let path = {
+            // An installed app starts in a folder it may not write to (`/` when opened from the
+            // Finder), so it keeps its database in its own data folder. Only `tauri dev` uses the
+            // working directory (`app/shows.db`).
+            let path = if cfg!(mobile) || !tauri::is_dev() {
                 let folder = app.path().app_data_dir()?;
                 std::fs::create_dir_all(&folder)?;
                 folder.join("shows.db")
+            } else {
+                std::path::PathBuf::from("shows.db")
             };
-            #[cfg(desktop)]
-            let path = std::path::PathBuf::from("shows.db");
             let conn = db::init_db(&path).expect("Failed to initialize database");
             app.manage(db::DbState(Arc::new(Mutex::new(conn))));
 

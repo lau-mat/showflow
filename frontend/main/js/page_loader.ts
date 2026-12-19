@@ -1,4 +1,5 @@
 import type { Feature, PlatformProfile } from "/shared/js/platform";
+import { reportFailure } from "./failure_view";
 
 export interface PageDef {
     /** `params` is whatever follows the page name in the hash (`#invite/<token>` gives `<token>`). */
@@ -54,7 +55,7 @@ export class Router {
 
     /** Routes the initial hash and follows later changes. */
     start(): Promise<void> {
-        this.win.addEventListener("hashchange", () => { this.navigate(this.hash).catch(console.error); });
+        this.win.addEventListener("hashchange", () => { this.navigate(this.hash).catch(reportFailure); });
         return this.navigate(this.hash);
     }
 
