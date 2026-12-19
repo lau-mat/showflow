@@ -5,5 +5,11 @@
     <!-- Shown by macOS and iOS when ShowFlow first looks for, or offers, sessions on the network. -->
     <key>NSLocalNetworkUsageDescription</key>
     <string>ShowFlow finds and hosts live sessions on your local network.</string>
+    <!-- Sessions on the local network are plain http/ws. -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
 </dict>
 </plist>

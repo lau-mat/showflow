@@ -260,8 +260,8 @@ pub fn migrate(conn: &mut Connection) -> Result<(), String> {
     get_migrations().to_latest(conn).map_err(|e| e.to_string())
 }
 
-pub fn init_db() -> Result<Connection, String> {
-    let mut conn = Connection::open("shows.db").map_err(|e| e.to_string())?;
+pub fn init_db(path: &std::path::Path) -> Result<Connection, String> {
+    let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
     migrate(&mut conn)?;
     Ok(conn)
 }

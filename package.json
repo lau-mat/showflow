@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "tauri": "tauri",
+    "ios": "VITE_CLOUD_URL=http://127.0.0.1:8080/api tauri ios build --debug --target aarch64-sim && xcrun simctl install booted app/gen/apple/build/arm64-sim/showfow.app && xcrun simctl launch booted com.laurens.showfow",
+    "android": "VITE_CLOUD_URL=http://10.0.2.2:8080/api tauri android dev",
     "dev": "vite",
     "dev:app": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "dev:session": "vite --config vite.session.config.js --host 127.0.0.1 --port 1421 --strictPort --open /client.html",
